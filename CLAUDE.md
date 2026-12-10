@@ -8,10 +8,10 @@
 
 **Key concepts:**
 - `setConfig(config)` — Lovelace contract; normalizes config and re-renders if `hass` is set.
-- `set hass(hass)` — Lovelace contract; diffs `prev.states` vs `next.states` against the config's entity set (`_isRelevantHassChange`) and runs `updateLights()` only when something relevant changed. First call goes through `_renderAll()`.
+- `set hass(hass)` — Lovelace contract; diffs `prev.states` vs `next.states` over `_watchedEntityIds()` (the lights, canvas-element entities, the adaptive-lighting switch and the wall door sensors) in `_isRelevantHassChange`, and runs `updateLights()` only when something relevant changed. A hass object with the SAME `states` object (HA also replaces hass for themes, the user, panels and the registries) is irrelevant without a lookup. The id list is memoized on the identities of `_config`, `entities`, `canvas_elements`, `glow_walls` and the switch id; the card replaces those arrays whenever it edits them, so a new path that edits one IN PLACE must clear `this._watched`. An irrelevant change re-checks the `ha-icon`s only while `_iconsSettled` is false (§3). First call goes through `_renderAll()`. Every later call is HELD while the card is DETACHED (`_holdHassWhileUnseen`, its first statement): `_hass` still becomes the newest object, `prev` for the next applied update is the last hass the DOM showed (`_hassShown`), and exactly one catch-up runs on reconnect or at HA's next assignment (§8f). A card in a hidden tab is NOT held.
 - **Never enumerate `hass.states` in the card** (`Object.keys/values/entries`, `for…in`; the editor may). Kiosk Assistant's "Filter dashboard updates" treats a card that does as reading every entity and stops filtering the whole view, so a wall tablet then processes every state change in the house. Walk `hass.entities` (the display registry) and look ids up in `hass.states` instead, as `_loadZigbeeGroups` and `findAdaptiveSwitches` do.
 - `_renderAll()` — destructive: writes the whole `shadowRoot.innerHTML`, caches element refs, calls `_attachEventListeners()`. Calls `_cancelActiveInteractions()` first so an in-flight gesture commits its pending value before the DOM is wiped.
-- `updateLights()` — non-destructive: walks each `.light` and toggles classes / sets styles based on current state (color, on/off, selected, unavailable). Drives `_updateControlValues`, `_refreshColorPresets`, `_updateAllGlows`, `_repositionLabels`.
+- `updateLights()` — non-destructive: walks each `.light` and re-applies classes / styles (color, on/off, selected, unavailable) to the markers whose state OBJECT or selected flag changed since they were last painted (`_markerPaint`, see §3). Every other marker already shows exactly that. Drives `_updateControlValues`, `_refreshColorPresets`, `_updateAllGlows`, `_repositionLabels`.
 
 ---
 
@@ -43,7 +43,7 @@
 **Flow:** `_renderPresetsContent()` → `_renderColorPresets()` + (separator) + `_renderTemperaturePresets()` + `_renderEffectPresets()`.
 
 **Color presets (`_renderColorPresets`):**
-1. `_getLiveColors()` walks `state === 'on'` entities, filters by `color_mode` ∈ `RGB_COLOR_MODES`, deduplicates with `_rgbDistance() < COLOR_TOLERANCE` (constants on the class).
+1. `_getLiveColors()` walks `state === 'on'` entities, filters by `color_mode` ∈ `RGB_COLOR_MODES`, deduplicates with `_rgbDistance() < COLOR_TOLERANCE` (constants on the class). `_renderColorPresets` returns `''` before this walk when there are no `color_presets` and `show_live_colors` is off, the only thing it could return then.
 2. Filters live colors against config presets so config wins on collision.
 3. Each preset is a focusable `<div role="button" tabindex="0">` carrying `data-preset-color`, optionally `data-preset-rgb`, and `data-preset-entities`.
 
@@ -76,6 +76,32 @@
 ```
 
 **`updateLights()`** does in-place sync without rebuilding the DOM: state class, color, selection, and the `unavailable` class + badge are added/removed lazily.
+
+**A marker is repainted only when its state object or its selected flag changed.** `_markerPaint` is
+a WeakMap from marker element to the `{st, selected}` pair it was last painted with. Everything the
+marker body writes is a pure function of three inputs: the HA state object (immutable, so a change is
+a new object), the selected flag and the config. Config only changes through `setConfig`, which
+re-renders, so every marker starts with no entry. A state update repaints the one marker that changed
+and a tap the two whose flag flipped, instead of all of them on a ~60-light plan (~0.13 ms per marker
+at a 6x CPU throttle, ~7.7 ms per pass). This is sound only while nothing outside `updateLights`
+writes a marker's classes, inline styles, aria attributes or badge (grep-verified). A new path that
+does must drop that marker's entry (`this._markerPaint.delete(el)`), or the next pass treats it as
+already painted. The uncalled `_rerenderLightsForDisplayMode` is such a path if it is ever revived.
+`_renderAll` must keep building fresh markers on every config change; if it ever starts reusing
+`.light` elements across a config change, it has to reset `_markerPaint`.
+
+**Icons are re-checked only until they have rendered** (`_iconsSettled`). HA calls `set hass` for
+every state change in the house, and re-walking ~60 settled `ha-icon`s on each one was most of an
+irrelevant update's cost (~1.1 of ~1.3 ms at 6x). `_refreshEntityIcons` records the result of each
+full check: true once every `ha-icon[data-icon]` has an SVG, or when there are none. The hass paths
+(the irrelevant branch of `set hass`, and `updateLights`) skip it while that holds. The latch only
+describes the DOM because every path that puts such an icon there runs a full check afterwards:
+`_renderAll` (markers, the power toggle, the switch-only segment) and its rAF recovery ticks, and
+`_forceIconRerender`. `iron-iconset-added` and the tab becoming visible also run one. A new path that
+inserts one must do the same. Two consequences: an icon that loses its SVG with none of those events
+(never observed) stays blank until one happens, and settled icons keep the `hass` expando from the
+last full check rather than the newest hass (HA's `ha-icon` has no `hass` property, so that expando
+only holds one old hass object in memory).
 
 **Color resolution:** `_resolveEntityColor(id, isOn, attributes)` consults `color_overrides`, then domain-specific defaults (`switch_on_color`/`switch_off_color`, `binary_sensor_*_color`, `scene_color`), then `attributes.rgb_color`, with `'#ffa500'` fallback for unknown.
 
@@ -173,12 +199,38 @@ including the abort path, which is precisely where this card has been bitten bef
 grip drag that never got a pointerup). `_createSelectionShape` returns a `div.selection-box` or an
 `svg.selection-lasso` and the rest of the machine does not care.
 
-**The hit test is one function with a predicate.** `_selectLightsWhere(hits)` walks the markers,
-computes each on-screen centre relative to the canvas, and asks. `_selectLightsInBox` and
-`_selectLightsInLasso` are both two lines over it, so the exempt filtering, the additive base and the
+**The hit test is one function with a predicate.** `_selectLightsWhere(hits, rect)` walks the
+markers and asks about each one's on-screen centre relative to the canvas. `_selectLightsInBox` and
+`_selectLightsInLasso` are both a few lines over it, so the exempt filtering, the additive base and the
 no-op guard exist once -- the alternative was a second copy of the block this section spends four
 paragraphs explaining. Screen space, not plan percentages, is also what makes the lasso correct under
 `plan_rotation` for free: the markers are already where the turn put them.
+
+**The centres are MEASURED once per band, not once per frame.** `_createSelectionShape` calls
+`_markerCentres()` before it writes anything: one canvas `getBoundingClientRect` and one per `.light`,
+the same rect and the same centre arithmetic the per-frame walk used, while layout is still clean. The
+result rides on the band (`_selectionBox._hitCentres`, in px, with the canvas box it was measured in),
+so it dies with it, and every claim, lazy materialize and swap measures afresh. Measured, not computed
+from config, because the band selects what is DRAWN: a per-entity `style_overrides` or the card's
+`custom_css` can move a marker off its configured point, and a drag across the drawn marker must take
+it. The candidate set is the same `.light` list: markers are only created by `_renderLightsHTML`, and
+`_renderAll` cancels a live band before it writes.
+
+Per frame the walk now costs no marker reads at all. It used to cost one `getBoundingClientRect` per
+marker, behind a canvas read that paid for the layout the band's own write had just dirtied. The box
+shape still reads the canvas once per frame, to notice a resize; the lasso takes its canvas box from
+`_extendLasso`, which reads it before its own writes and keeps it on the band
+(`_selectionBox._hitRect`). If that box differs from the one the centres were measured in, the centres
+are scaled to it, which is what percentage-placed markers do; a CSS offset in px scales along with
+them. Measured over a 40-move mouse drag on a ~60-light plan at 1x: `getBoundingClientRect` calls went
+from 2611 to 223 for the box and from 2443 to 149 for the lasso, with the same selections and
+commits; of those, one per marker plus one for the canvas are the measurement the band takes when it appears.
+
+The cost of not re-measuring: nothing a band does moves a marker, but a marker that moves while one is
+up -- a keyboard nudge, undo, redo or Rearrange mid-drag, the 200 ms `_smoothApplyPositions` slide of
+one of those still running when the band appears, or `custom_css` that moves a marker when its state
+changes -- is hit where it was when the band appeared. With no band live (no caller does that today)
+`_selectLightsWhere` measures for itself.
 
 **A lasso of two points selects nothing, and that is how the commit bug was found.** `_extendLasso`
 commits a vertex only once the finger is `LASSO_MIN_STEP` (3px) from the last COMMITTED one. The first
@@ -212,9 +264,14 @@ the other does not.
 **No ray-casting rule can fix that**, and that is a property of the question rather than of the
 implementation: a hole and the outside world have the same winding number (0) and the same crossing
 parity (even). `lassoEnclosure` therefore asks the only question that separates them -- what can reach
-the EDGE of the plan. It rasterises the outline onto a 128x128 grid, floods from the border through
+the EDGE of the plan. It rasterises the outline onto a 128x128 grid, floods from the edge through
 whatever the line does not occupy, and every cell the flood never reached is enclosed, holes included
-by construction.
+by construction. The flood is confined to the outline's bounding box grown by one cell and seeded from
+that box's rim, which gives the same answer: every line cell is inside the box, so a cell outside it
+reaches the edge in a straight line, and any path from the edge into the box crosses the rim. A lasso
+round one room therefore floods a few hundred cells per frame instead of all 16384: 9.9 -> 1.4 ms over
+the frames of a lasso of about 120 points at 1x. 882 outlines (spirals both ways round, off-canvas,
+empty and one-point) gave 0 differences against the whole-grid flood over 14.7M point checks.
 
 `_selectLightsInLasso` ORs the two: `pointInPolygon` is exact and decides the boundary to the pixel,
 the grid decides whether a point it called "outside" is actually sealed in. A cell the LINE passes
@@ -244,6 +301,26 @@ gold `drop-shadow` and a marching dash. All three take the same `d` in one `quer
 so the halo cannot drift off the core. The march is disabled under `prefers-reduced-motion` -- the
 card's global rule only zeroes `--transition-fast`, and an animation needs saying separately.
 
+**The band is its own compositor layer, and its march is stepped.** `.selection-lasso` carries
+`will-change: opacity`, so the layer exists exactly as long as the lasso SVG does; z-index 3 already
+made it a stacking context, so nothing paints in a different order. Squashed into the markers' layer,
+every pointermove's new `d` and every march frame re-rastered the icons under the band. What the layer
+costs: a layer census mid-lasso shows 9 -> 11 layers -- the band's own, sized to what it has drawn,
+plus a small overlap layer for a selected marker that paints above it. Both go when the lasso SVG is
+removed.
+
+The march is `steps(8)` over the same 520ms -- 2 units a step, ~15 changes a second -- because it is a
+main-thread animation: every frame that changes it repaints the band and goes through the display
+compositor, while a frame where the step does not change paints nothing. A moving finger rewrites `d`
+every event anyway, so the steps only pay while the hand rests or creeps. It is a declared look
+change: the dash crawls in visible steps instead of gliding.
+
+Measured with a finger resting on a live lasso for 2.4s on a ~60-light plan (1x): the layer alone took
+GPU tile raster from ~580ms to ~250ms (the plan-sized layer under the band repainted 6 times instead
+of 257); the steps alone took ~280 -> ~125 paints and ~265 -> ~115 GPU render passes, with or without
+the layer; both together, 128 paints, 116 render passes and 136ms of tile raster, against 279 / 261 /
+621ms before.
+
 **`selection_color` is RGB rather than a CSS colour, and that is a constraint rather than laziness.**
 The band needs the one hue at four alphas -- fill 0.20, halo 0.55, core, glow 0.95 -- so the
 components have to be separable. A named colour or an `hsl()` cannot be taken apart without a browser
@@ -270,10 +347,12 @@ purely an obstacle. `_syncSelectingClass` toggles `.selecting` off `!!_selection
 removing the class hands it back to the base rule's 200ms fade. The rule sits AFTER
 `.controls-floating.visible` because both are two classes and source order is what
 decides at equal specificity -- the same trap the `selection_color` override fell
-into one release earlier. And, since v1.56.2, after `.auto-placed` and `.cf-snap` too:
-it used to sit above them, so whenever the panel was tracking a selection (an
+into one release earlier. And, since v1.56.2, after `.auto-placed` too:
+it used to sit above it, so whenever the panel was tracking a selection (an
 additive band, or a band starting while the deselect fade still holds `auto-placed`)
 `.auto-placed`'s transition won and the panel faded for 200ms instead of going at once.
+A slide still running when the band starts is stopped by `_syncSelectingClass` itself:
+since v1.57.0 the slide is a script animation (§7), and no rule reaches one.
 
 **ONLY the floating panel.** `controls_below` is in FLOW, so hiding it would collapse
 the card's height mid-gesture, which is a worse interruption than the one being
@@ -295,6 +374,30 @@ and `belowUnaffected`.
 `--transition-base`, so a sample on the boundary reads 0.86 or 1 depending on
 scheduling -- which is what made `panelStepsAsideBoth` and `panelNeverStuck` trade
 failures between runs while the card was correct in both. They sample at 400.
+
+**A hidden panel drops its backdrop blur -- once nobody can see it.** `backdrop-filter` is a
+render pass of its own in the display compositor -- a read-back and a blur of the panel's box --
+in every frame the panel takes part in, at opacity 0 too, and opacity 0 is where a wall tablet
+spends its day. Two rules, after `.selecting`:
+
+- `.selecting` drops it at once: that panel is at opacity 0 at once (`transition: none`).
+- A panel that is neither `.visible`, `.auto-placed`, `.dragged`, `.selecting` nor `.dragging`
+  drops it through `transition: opacity var(--transition-base), backdrop-filter 0s 0.25s`: a
+  delayed transition keeps the old value until it starts, so the blur outlasts the 200ms fade and
+  then goes in one step. That covers a panel at its CSS anchor, which matches the moment `.visible`
+  goes. A placed panel holds `.auto-placed` until its fade has finished (`_cfClearTimer`) and loses
+  the blur 0.25s after that. A hand-placed panel keeps its blur while hidden.
+
+`.selecting` and `.dragging` stay OUT of the second selector on purpose: without its last two
+`:not()`s it matches those panels too, and at (0,4,0) its transition list outranks their
+`transition: none` (0,2,0) and fades a panel they exist to snap away -- measured, 11 visible
+frames instead of none. Measured at 1x: render passes per swap 2 -> 1 with nothing selected (light
+bumps) and during a lasso (265-269 -> 135-136 passes in 2.4s); unchanged during the deselect fade.
+A layer census with nothing selected: drawing layers 6 -> 4. Pixel-identical at rest in every
+state, and the blur is on through every frame of every fade. The fixed `dark` and `light` palettes
+paint the panel at 95% opacity, so even a VISIBLE panel shows its blur at 5% strength; dropping it
+there too would be a small visible change and is not done (`theme.glass` is the only option that
+sets `--controls-backdrop`).
 
 **All three selection options have editor rows, under Interaction**, and each one
 DELETES its key at the default rather than writing it -- nobody's YAML should grow a
@@ -469,13 +572,76 @@ selectable, exempt}], roomOfLabel, dead}`. `selectable` excludes `_isSelectableE
 `roomOutline` traces each room via closing (2 grow + 2 shrink, so a light-sized notch does not
 crenellate the edge), edge following and Douglas-Peucker on the OPEN loop -- simplifying the closed
 one collapsed every outline to nothing, because its first and last points coincide. Restricted to the
-room's bounding box: 70ms -> 15-26ms for the whole plan.
+room's bounding box: 70ms -> 15-26ms for the whole plan. Every label's box comes from ONE pass over the
+grid per geometry (`geom._labelBoxes`, label 0 included, so any label list selects exactly the cells a
+`Set` of it would). The label test is a `Uint8Array`. The boundary edges live in two typed slots per
+grid vertex, because a vertex has at most two outgoing boundary edges; the slots are popped last-in
+first-out, as the per-vertex arrays were, and `order` replays the insertion order the Map iterated in.
+So the loops, and the paths, are the ones the Map version traced: 2078 outlines compared byte for byte
+over 12 plan variants (aspects 1/1.6/4.15, dividers and doorways on and off) and 60 fuzzed plans, 0
+differences. Every outline of a ~60-light plan, in node at 1x: 9.3 ms -> 5.4 ms cold, 9.3 -> 3.5 ms
+warm.
 
-**Caching is two-layered** (`_roomModel`): geometry keyed on the walls/dividers arrays' IDENTITY,
-the aspect rounded to 0.01 and the doorway flag (setConfig re-normalizes, so a config change always
-rebuilds); membership keyed on a positions + selectability string, re-checked from `updateLights` via
-`_syncRooms`. Hit tests between ticks reuse the last settled model. Outlines are traced lazily per
-model and the SVG rebuilt only when the model or the rotation changes (`_ensureRoomPaths`).
+**Caching is by CONTENT, one geometry per card** (`_roomModel`). The arrays' identity is still the
+first check. When it fails (every setConfig re-normalizes them), the card compares a content key with
+the geometry it holds: everything `roomGeometry` reads, i.e. `ROOM_GRID`, the aspect rounded to 0.01,
+the doorway flag, and every wall's and divider's `x1,y1,x2,y2` as the number it divides. Only a
+different key cuts again, and the new geometry replaces the old one. So a setConfig that
+re-normalizes the same walls keeps the cut. Nothing is shared between cards and nothing outlives one:
+a geometry keeps two grids at 5 bytes a cell (~0.7 MB for a plan four times wider than tall, ~2.9 MB
+for a square one), so a re-created card (HA re-creates the card on every save, the editor preview on
+every keystroke) and a second card on the same plan cut their own, as before.
+
+Membership is memoized ON the geometry (`geom._members`, 4 entries) under the exact
+`{id, x, y, selectable}` list. The per-card key (positions to 0.01, plus selectability) still decides
+whether to look again between rebuilds, and `updateLights` re-checks it via `_syncRooms`. Outlines are
+memoized on the geometry too (`geom._outlines`, by sorted label set, up to 64), and filled in per
+model only where missing (`_roomOutlines` / `_traceRoomOutline`). Both memos go through `_roomMemo`
+(least recently used out first). The SVG is rebuilt only when the model or the rotation changes
+(`_ensureRoomPaths`).
+
+**Every rebuild re-assigns the rooms, even onto the same geometry**, exactly as before: the
+membership key is reset whenever the arrays, the aspect or the doorway flag change, every setConfig
+included. That is not caution. The key rounds positions to 0.01 and `roomMembership` reads the exact
+ones, so a setConfig that moves a light by less than the rounding across a wall must still put it in
+its new room, the room a fresh card would give it. The re-assignment goes through `geom._members`
+under the exact list, so a same-content setConfig costs a Map hit and a new model wrapper around the
+same rooms and outlines. A real change to the walls, dividers, doorway flag or aspect cuts again,
+exactly as before. Nothing mutates a geometry once it is cut: `_labelBoxes`, `_members` and
+`_outlines` are lazy, deterministic additions. Hit tests between ticks reuse the last settled model.
+Measured at 1x on the first version of this cache, whose per-card path this is: three same-content
+setConfigs on one card cut, assign and trace nothing after the first.
+
+**The rooms are built after the first paint, not inside it** (`_syncRooms` ->
+`_scheduleRoomWarmup`). Take a fresh room layer with nothing that would show a room: no selection,
+press, hover or flash (`_roomVisualWanted`). The cut and the outlines are then left to a warm-up,
+which starts one frame later and runs in back-to-back timeout slices: the model in one slice, then
+~8 ms of outlines per slice, then the paths. This was the largest piece of the first render: 253-329
+ms of the ~1.1 s load frame at 6x on a ~60-light plan.
+
+Every slice re-reads `_roomModel(true)`, so a change in between just rebuilds. Three things stop it:
+
+- A null model ends it; the canvas observer and `_onCanvasGeometryChanged` ask again.
+- `disconnectedCallback` cancels it (`_cancelRoomWarmup`); the reconnect's repaint asks again.
+- A hidden page runs no frame.
+
+So no build runs for rooms nobody can see. It does not use idle callbacks, because they starved
+under load: at 6x, only part of the outlines had been traced 1.5 s after ready.
+
+Anything that SHOWS a room still builds synchronously, as before:
+
+- A selection (tap, lasso, Ctrl+A, `_commitSelection`) takes `_syncRooms`' full path.
+- A press settles the model and its paths before its hit test (`_armRoomPress`).
+- A hit test builds the model.
+- A mouse hover that lands during the warm-up reaches `_syncRoomVisuals` without `_syncRooms`, so
+  the next slice sees it and finishes everything at once.
+
+Measured at 1x on a cold cache, all identical to before: a tap in the mount's own task selects the
+room under it, caption and all, on a 90 deg plan too; a selection of a whole room in the mount's task
+outlines it in that same task; a detach during the warm-up builds nothing until the reattach, which
+builds them all. The paths now appear 46-84 ms after the append instead of inside it. A mouse resting
+on a room right after the append shows the hover preview at 93 ms, against 88-91 ms before; the 80 ms
+rest dominates either way.
 
 **The gesture is DECIDE AT RELEASE.** Nothing touches the selection until the hand decides, by
 lifting or by moving `ROOM_SLOP` (12px). The hold changes what the decision MEANS, never whether it
@@ -565,6 +731,15 @@ re-adding a class does not replay an animation. Pending lights get `.room-pendin
 OUTSIDE the marker, lifted out of the has-selection dim; the `.off` variant needs its own selector to
 out-specify the dim's). The canvas gets `room-armed` (`copy` cursor) and `room-hover` (pointer).
 
+The two class sweeps (rooms and halos) re-run only when their inputs change. `layer._roomVisKey`
+joins every value they read: covered ids, `many`, armed, press, press-clear, hover, `instant`, and
+the flash's id, kind and PARITY. Parity is included, so a replayed animation still changes the key.
+`layer._roomVisFirst` retires the key when `_ensureRoomPaths` rebuilds the paths, because a rebuild
+always creates a fresh `defs` first child. A new input to either sweep must go into that key.
+`.room-pending` is swept only while a ring is wanted or the last sweep left one
+(`layer._roomPendingAny`). That holds because nothing else sets the class, and markers and the layer
+are rendered together. Measured: ~1.2 ms per update at 6x, on almost every pass.
+
 **The floating panel clears the ROOM, not just its lights** (`_roomPlacementBox`). Reported as "the
 color selection modal is overlaid on the room when we select one": placement cleared the bounding box
 of the selected MARKERS, and a room's lights sit well inside its walls, so a panel GAP px past them
@@ -627,11 +802,11 @@ rings, `+ Hotbox · 3`, selection unchanged until the lift), `holdAlreadySelecte
 (swapped shape, additive), `quickLassoReplaces`, `smallWiggleStillTaps` (9px is still a tap),
 `shiftToggles`, `multiTouchNothing`, `escapeCancels`, `cancelArmedCommits`, `touchTap`, `hover`,
 `selectAllThin`, `strayLightNoOutline`, `rotated` (90 deg), `disabled` (no layer, tap clears as
-before), `noAutoDoorways`, `editorSwitch` (deletes the key when off) and `yaml` -- plus one probe per adversarial-review finding: `secondFingerDuringBand`, `escapeThenMove`, `oneLightRoomKeepsOutlines`, `exemptRetapClears`, `exteriorWallLight` (all four walls, aspects 1/1.6/4.15), `noRoomTapFivePx`, `shiftAddPulse`, `detachMidPress` and `manyFlashStaysThin`. Run its suites with rAF shimmed to a 16ms timer when the pane is hidden. Its `frame()` is a
+before), `noAutoDoorways`, `editorSwitch` (deletes the key when off) and `yaml` -- plus one probe per adversarial-review finding: `secondFingerDuringBand`, `escapeThenMove`, `oneLightRoomKeepsOutlines`, `exemptRetapClears`, `exteriorWallLight` (all four walls, aspects 1/1.6/4.15), `noRoomTapFivePx`, `shiftAddPulse`, `detachMidPress` and `manyFlashStaysThin`. Run its suites with rAF shimmed to a 16ms timer when the pane is hidden. A probe that reads `#roomLayer` straight after a mount, with no interaction, has to let the post-paint warm-up finish: one frame plus a few timeouts, which `mount()`'s wait covers at 1x; in a hidden pane the frame is the ~1 Hz rAF, so shim it. `model`'s `ms` times a fresh cut on a fresh card; there is no page-wide cache to clear. Its `frame()` is a
 30ms timer, not rAF: with the pane hidden rAF runs at ~1Hz, which turned a double tap into two taps
 a second apart. And Escape must be dispatched on DOCUMENT, which is where the card listens.
 
-**Cancellation:** `_cancelActiveInteractions()` is the single sink for "abort everything." It releases capture, clears `_dragState`, all timers, magnifier state, color-wheel gesture, and commits any pending slider value. It's called from `_onPointerCancel`, `disconnectedCallback`-equivalent (via `_cancelActiveInteractions`), `visibilitychange` (when `document.hidden`), `window.blur`, and at the top of `_renderAll`.
+**Cancellation:** `_cancelActiveInteractions()` is the single sink for "abort everything." It releases capture, clears `_dragState`, all timers, magnifier state, color-wheel gesture, and commits any pending slider value. It's called from `_onPointerCancel`, `disconnectedCallback`-equivalent (via `_cancelActiveInteractions`), `visibilitychange` (when `document.hidden`), `window.blur`, and at the top of `_renderAll`. The hidden branch of `visibilitychange` also releases the field's scratch canvas (`_releaseFieldScratch`, §8f); the visible branch re-checks the icons, re-runs the glows and bumps `_fieldGen` before it asks for a draw, so that redraw is a full repaint (§8). Nothing is held while the page is hidden, so there is nothing for it to release.
 
 ---
 
@@ -1033,7 +1208,35 @@ notice something; a scrollable panel cannot be talked out of it.
 
 It runs from the top of `_placeFloatingControls`, after the `.dragging` guard and before a single
 placement measurement — it is the one thing that changes the panel's SIZE, and the write-guard below
-assumes the size it measures is final.
+assumes the size it measures is final. **Only while the panel can be seen: while it is `.visible`, and
+until the fade that hides it is over.** A band adds `.selecting` next to `.visible`, never in place of
+it, so a band does not stop the fit. When `updateLights` takes `.visible` off a panel that had it, it
+opens a fit window (`_cfFitUntil`), because a panel that is fading out is still on screen and the
+deselect that hides it can also resize it: with the default effect filters (selected `all`, nothing
+selected `any`) the effect presets switch from the selection's pool to the whole plan's, and the
+presets row grows mid-fade. Inside that window the fit runs exactly as it always did, so the fading
+panel is trimmed and shows no scrollbar. The window is open (`Infinity`) until the SECOND frame after
+the deselect, and from that frame it closes `_cfFadeMs(panel)` + 34 ms later (two frames, as the clear
+timer allows). It is not counted from the deselect's own task: the fade starts at the first style
+flush after that task, and a slow device can push that well past it, so a window counted from the task
+closed while the panel was still fading and a later change that grew the panel was not re-fitted
+(measured with the deselect task kept busy 200-300 ms: bars stayed 24px with 34px of overflow, where
+v1.56 re-fitted to 16px / 10px). Each deselect numbers its window (`_cfFitStamp`), so only the newest
+one closes it. In a hidden document rAF does not run, so a window opened there stays open until the
+page shows: the fit then runs on every placement in between, as it always did before this change.
+After it, a hidden panel is never measured: the idle path returns before reading a rect. The
+`updateLights` that adds `.visible` places the panel, and so fits it, in the same pass, before
+anything can be seen. A hand-placed box never slides and is re-clamped at its fitted
+size as soon as it shows. Fitting an invisible box was the forced layout of every state update with
+nothing selected: 3.7 of placement's 4.2 ms per update at 6x.
+
+**So the fit state of a HIDDEN panel is undefined until it shows.** Before the first selection,
+`.tight` may be absent where the panel would need it, and a state change while hidden can leave a
+stale `--color-bar-h`: neither is visible (opacity 0), and both are recomputed in the task that shows
+the panel. A probe or test that reads `.tight`, `--color-bar-h` or the panel's overflow must read them
+after `.visible` is set (or inside the fade window), never on a hidden panel. (Also visible in a dump:
+the template's trailing space in `class="controls-floating "` survives until the panel is first
+fitted, because the fit's `classList.remove` used to normalise it. That has no CSS effect.)
 
 Three more things the live drag owns: `_applyFloatingPos` bails while `.dragging` (every watched state
 change calls `updateLights`, including the ones this card just caused, and it would rewrite the position
@@ -1098,8 +1301,10 @@ Three lifecycle details that are load-bearing and invisible. `_renderAll` RESETS
 `_els.controlsFloating`, because a fresh element carries no `auto-placed` class and may be a different
 size -- the editor re-renders on every keystroke, and `_cfSide`/`_cfFreeY` would otherwise carry a
 decision made for the previous geometry into the first placement on this one. The grip's `pointerdown`
-adds `.dragging` BEFORE it reads the rects, because that class kills the `left`/`top` transition, so
-grabbing the panel mid-slide measures where it is going rather than where it happens to be this frame.
+adds `.dragging` and cancels a slide still running (`_cfSlide`) BEFORE it reads the rects: the slide is
+a transform animation over a left/top that is already at the target, so grabbing the panel mid-slide
+measures where it is going rather than where it happens to be this frame. (The class alone stopped it
+while it was a transition; no rule reaches a script animation, so the handler cancels it.)
 And `_refreshColorPresets`' `requestAnimationFrame` re-places after `_updateSeparatorVisibility`, which
 can un-hide the power separator, re-wrap the presets row and change the panel's height a frame AFTER
 placement measured it.
@@ -1118,6 +1323,11 @@ The two halves meet in the middle -- placement clears the label BAND via `soft`,
 label's WIDTH is its own `offsetWidth` and that is only known HERE, after placement has run.
 Reading the rect here is safe and free: `updateLights` calls `_placeFloatingControls` before
 `_repositionLabels`, and this method already flushes layout for `offsetWidth`.
+`_repositionLabels` returns before measuring anything, the canvas included, when no selected or
+hovered marker has a `.light-label`. That is the condition its old `visibleLabels.length === 0`
+return tested, but the old return came after a canvas `getBoundingClientRect` and a walk of every
+marker. That cost ~1.2 ms per update at 6x, and on every tap it was the forced layout that paid for
+placement's `--cf-x` write. `window.innerWidth` is read once per call, not once per marker.
 
 **A dragged panel stops tracking, permanently, and that reads as a bug.** `_saveFloatingPos`
 writes to `localStorage` keyed per card, so a position survives reloads, and
@@ -1198,7 +1408,16 @@ on every deselect (frames 380->381, 849->850, 1238->1239). Now a panel that is H
 gone, or `.selecting`) keeps both until the fade is over: `_cfClearTimer`, set to `_cfFadeMs(el)` --
 the COMPUTED opacity duration + delay, so a theme's `--transition-base` and reduced motion's 0 are
 honoured, and 0 means clear at once -- plus two frames, because the transition starts at the next
-style flush rather than at the call. It parks at opacity 0. `_cfAt` is deliberately kept while it
+style flush rather than at the call. That flush can come late: on a slow tablet the deselect task
+itself can outlast the timer, and the clear then threw the box to its anchor at FULL opacity (measured
+with the task kept busy 300ms). So the timer's callback asks the fade itself: while the panel is still
+hiding it reads `getAnimations()` -- which flushes style, so a fade no frame has started yet starts
+there and reports all of it -- and while an `opacity` transition is running it re-arms for what is
+left plus the same two frames. A selection arriving cancels the re-armed wait exactly like the first
+one (same `_cfClearTimer`). An engine without `getAnimations()` keeps the timer alone. So does a
+hidden document (`document.hidden`): it runs no frames, so the fade stands still until the page shows
+and waiting on it would re-arm the timer for as long as the tab stays hidden, and nobody can see the
+box move, so it clears at once. It parks at opacity 0. `_cfAt` is deliberately kept while it
 waits: it still describes what is on the element.
 
 Cancelled by a selection arriving first (top of the marks path: the panel moves on from where it
@@ -1211,17 +1430,80 @@ that stays up (`always_show_controls`, a `default_entity` with
 no position) has no fade to wait for and is handed back at once -- HEAD and the fix give identical
 traces there.
 
-**A panel nobody can see has nowhere to slide FROM.** Fading in from fully hidden, `.auto-placed`'s
-`left` transition started wherever the box had been parked -- `left: 50%` interpolates to px while
-`top: auto` cannot, so one axis snapped and the other slid -- and the first visible frames were
-mid-slide: 19-20px off target on the harness plan, ~46-50px in the recording. The write block reads
-the computed opacity and, below 0.05, holds `.cf-snap` (opacity transition only, AFTER `.auto-placed`
-in source) for one style flush, then drops it; the flush commits the position, so removing the class
-changes no left/top value and nothing starts. Gated on what is ON SCREEN, not on how the box got
-there, so it also covers the two other ways in: a band ending (the panel was placed while
-`.selecting`) and the hand-placed retire -- `_placeFloatingControls` measures between the retire and
-the write, so a `dragged` panel that faded out with its group used to slide in from the anchor too.
-A panel that is still visible, even half-faded, slides exactly as before.
+**The slide is a script animation on `transform` (FLIP), not animated left/top** (since v1.57.0).
+At a placement the write block cancels any slide still running (`_cfSlide`), writes `--cf-x`/`--cf-y`
+(left/top jump straight to the answer) and then, when the box moved and can be seen (computed
+opacity >= 0.05), is not `.selecting` and `el.animate` exists, runs
+`el.animate([{transform: translate(dx, dy)}, {transform: 'none'}], {duration, easing, delay, fill: 'backwards', id: 'cf-slide'})`
+from where the box was. `dx`/`dy` start it exactly where the left/top transition used to: a box this
+method placed from the answer it wrote last (`_cfAt`), another placed box (`dragged`) from its
+computed `left`/`top`, plus the computed transform's `m41`/`m42` while a slide is still running, so a
+retarget carries on from where it is; a box with neither class -- at its CSS anchor, after a retire,
+or a fresh element after `_renderAll` -- from `left: 50%` on x and in place on y. In the panel's own
+px, never from its rect, which is in SCREEN px and a different length on a dashboard that scales the
+card (measured at 0.75, a rect-based delta started the slide 82-106px off). `.auto-placed` itself now
+transitions `opacity` only.
+
+The timing is read, before the first write, from the panel's computed `animation-duration` /
+`-timing-function` / `-delay`, which `.controls-floating { animation: none var(--transition-fast) }`
+gives it through the same cascade a CSS animation would have: `--transition-fast`, anything
+overriding it, and reduced motion's `animation-duration: 0.01ms !important`. A `custom_css` that gives
+the panel animations of its own turns each longhand into a comma-separated LIST, which `el.animate`
+rejects; the slide takes the FIRST item of each (split at top-level commas, so `cubic-bezier(...)` and
+`steps(n, ...)` stay whole), with that item's own unit. An easing the engine still rejects means no
+slide: the box just moves. `onfinish` drops `_cfSlide`.
+
+The slide fills `backwards`. A positive delay, which only a `custom_css` can give the panel, holds
+the box at the slide's START through the delay, as the left/top transition's delay held it. With no
+fill the box would sit at its target for the delay and then be thrown back to start the slide
+(Chrome 158, delays of 120 and 300 ms). With no delay there is no before phase, so the fill changes
+nothing, and it never fills forwards, so a finished slide holds no transform.
+
+**Every path that used to stop the transition cancels the animation**, because no rule reaches a
+script animation: `_renderAll`, `disconnectedCallback`, a band starting (`_syncSelectingClass`), the
+grip's pointerdown (right after `.dragging` goes on) and keyboard nudge, the hand-placed swap in
+`_applyFloatingPos`, and `_clearAutoPlacement`. A cancelled one never runs again, and nothing else
+restarts it. That is the reason it is a SCRIPT animation: a CSS animation starts again from its first
+frame whenever its rule starts to apply again, so a detach (a view switch, a conditional card, a
+masonry move) or a `display: none` on the card or an ancestor mid-slide replayed the whole slide (460px
+in the harness) when the card came back.
+`.harness/cf-slide.test.js` pins the slide (one `el.animate` per visible move, the timing read from
+the computed longhands including a `custom_css` list, no replay after a detach or `display: none`,
+every cancel site, and the `backwards` fill: E1 the fill itself, E2 a 50 ms `custom_css` delay that
+holds the box at its start, E3 no delay, timed and moving exactly as before), and
+`.harness/cf-fadeclear.test.js` the deselect clear that asks the fade.
+
+Why not left/top, and why not a transition: Chrome cannot run a left/top transition on the
+compositor (a trace of a reselect lists both as `compositeFailed`), so the old slide re-ran style,
+layout and paint on the main thread in every frame, right after the tap that caused it -- 5-9 layouts
+and 10-20 paints per sliding reselect at 1x, against 2 and 5 with a transform. A transform TRANSITION
+starts only from a value an earlier style pass has seen, so it needs a forced style + layout per
+placement to commit the translate; an animation needs none. The reads before the writes are of style
+the placement's rects have just brought up to date (the opacity; the transform only while `_cfSlide`
+runs; left/top only for a box this method did not place; the timing only when there is a slide to
+start), so a placement still forces exactly one style + layout, as before (10 of 10 placements on two
+layouts), and a trace shows the slide running with no `compositeFailed`.
+
+What it does differently, both declared:
+
+- A retarget heading back toward where the previous slide started used to finish that axis early
+  (CSS shortens a reversing transition, per property); every slide now takes the full
+  `--transition-fast`.
+- A detach or `display: none` mid-slide never replays it, but the animation keeps time on the
+  document timeline. Hidden for longer than the slide, the panel comes back at its target; hidden
+  for less (20-60ms, or a same-task toggle with a forced style pass), it shows the rest of the
+  original slide at its time-correct position, where the transition jumped to the target.
+
+**A panel nobody can see has nowhere to slide FROM.** Fading in from fully hidden, the slide started
+wherever the box had been parked -- from `left: 50%` on x and in place on y, because `top: auto` cannot
+interpolate -- and the first visible frames were mid-slide: 19-20px off target on the harness plan,
+~46-50px in the recording. The write block reads the computed opacity before any write and, below
+0.05, starts no slide: the box takes its new left/top and fades in where it is going. Gated on what is
+ON SCREEN, not on how the box got there, so it also covers the two other ways in: a band ending (the
+panel was placed while `.selecting`) and the hand-placed retire -- `_placeFloatingControls` measures
+between the retire and the write, so a `dragged` panel that faded out with its group used to slide in
+from the anchor too. A panel that is still visible, even half-faded, slides as before. `.selecting`
+never slides, whatever its opacity.
 
 Measure it with `.harness/cf-fade.html` (`?src=_baseline-head.js` loads a HEAD copy written by
 `git show HEAD:hass-spatial-lights-card.js > .harness/_baseline-head.js`; `compare(name)` runs a probe
@@ -1240,6 +1522,13 @@ in a hidden pane: without it they read a frozen fade or slide and fail on HEAD a
 per origin, so two tabs running at once flip each other's stored-position assertions. `cf-jitter.test.js` extracts
 the shipped `_clearAutoPlacement` as well now and has five deselect cases; two fail on HEAD (the hold
 itself), and the hand-placement one fails without the `auto-placed` check in the callback.
+
+**`cf-fade.html` names the script slide.** `snap()` listed the panel's animations as
+`transitionProperty || animationName`, and the slide (`id: 'cf-slide'`) has neither, so it listed as
+an empty name and `retireHidden`'s `/left|top/` test passed whether or not the panel slid. Since
+v1.57.0 a script animation lists as `'#' + id` (`#cf-slide`) and `retireHidden` tests
+`/left|top|cf-slide/`. The driver seeks script animations like any other, so the traced positions
+stay meaningful.
 
 **The editor preview used to write into the dashboard card's slot.** `_floatingPosKey` hashes the
 entity list and title, and the preview is built from the SAME config, so both hashed to one key.
@@ -1658,9 +1947,115 @@ runs 1, 50 and 100000 lm for finiteness and for the hang the sweep is documented
 
 **Light field (`light_field.enabled`).** One shared `<canvas class="light-field">` inside `#canvas`, between `.grid` and the `.light` markers. `.light-halo` (the icon-only / minimal-ui colour carrier) is gated on `!_fieldActive` alongside `.light-glow` — it is a second projected-light source, and left ungated it painted inside `.light`'s own stacking context (i.e. above the field canvas), double-glowing and escaping every wall. Each `.light` is its own stacking context (its glow sits at `z-index:-1` inside it), which is the structural reason the legacy glows can never merge — one surface fixes it. `_renderLightField()` draws every lit entity with `globalCompositeOperation='lighter'`, so overlapping colours add.
 
-Shadows are exact: `_computeVisibilityPolygon` sweeps rays at every wall endpoint (±epsilon, which lets the polygon round a corner) and every footprint vertex, taking the nearest hit. It runs in a per-light **affine frame** — `screen = L + R(direction)·diag(sx,sy)·local` — in which every glow shape is a unit primitive (disc / trapezoid / rectangle / 72-gon), so one code path covers all eight shapes. Sound because visibility is affine-invariant. `_getFieldEmitter` builds that frame and deliberately mirrors `_updateGlow`'s DOM geometry so existing glow configs render identically; the gradient radius is `SQRT2` in local units to match what CSS `radial-gradient(... farthest-corner)` resolves to.
+Shadows are exact: `_computeVisibilityPolygon` sweeps rays at every wall endpoint (±epsilon, which lets the polygon round a corner) and every footprint vertex, taking the nearest hit. It runs in a per-light **affine frame** — `screen = L + R(direction)·diag(sx,sy)·local` — in which every glow shape is a unit primitive (disc / trapezoid / rectangle / 72-gon), so one code path covers all eight shapes. Sound because visibility is affine-invariant. `_getFieldEmitter` builds that frame and deliberately mirrors `_updateGlow`'s DOM geometry so existing glow configs render identically. The gradient's radius is 1 local unit, the footprint's nominal edge, and it always was. The code used to scale the context around `createRadialGradient` to make it `SQRT2` (CSS `farthest-corner`), and `(50 + 40 sw)% x 70%` for `semicone`, but a canvas gradient is read through the transform in force when it is FILLED, not when it is created (the canvas spec says so, and Chrome agrees: a gradient created under `scale(2)` with r=10 has alpha 114 at 5px and 0 at 15px), so those radii never reached a pixel. `_fieldGradient` now creates radius 1 directly and paints the same pixels. Widening it would enlarge and brighten every glow on every existing card: a change of look, not a fix.
 
-Frames are quantized to 4px buckets and polygons cached in `_visPolyCache`, keyed on geometry only — colour, brightness alpha and selection never re-solve. `_wallGeomVersion` is an FNV-1a hash of the wall coordinates rather than a counter, because the editor calls `setConfig` on every keystroke. Scheduling is rAF **plus a 250ms setTimeout backstop**: a hidden document may never run the rAF, and the pending-handle guard would otherwise deadlock every later request.
+Frame sizes are quantized to 4px buckets. Solved polygons live in the card's own store,
+`_fieldPolys` (least recently used goes first, 2048 entries). Its key is CONTENT, not a version:
+
+- the occluder record's `token` (`_fieldToken`: interned per card, never reused), which names the
+  exact pixel geometry of every candidate wall, so walls, rotation and rect are all in it;
+- the states of only the doors within the light's reach;
+- the exact frame and the footprint (`fpSig`).
+
+That is every input of `_computeVisibilityPolygon`, so no clear is needed for a correct polygon and
+none can produce a wrong one: after a clear every lookup misses and the solver gives the same polygon
+again. `_dropFieldPolys()` empties the store, the per-slot records (`_visPolyCache`, now one record per
+fill slot in front of the store, emptied past 4096), the token table (at most 64) and the per-polygon
+bounds and `Path2D` (`_fieldPolyInfo`, the WeakMap behind `_fieldPolyMeta`) at exactly the six places `_visPolyCache` was always
+cleared: `_invalidateLightField` (every setConfig), `_onCanvasGeometryChanged`, the wall editor's light
+drag, `_addLightToPlan`, `_removeLightFromPlan` and `disconnectedCallback`. So a card holds what its
+current layout uses, nothing is shared between cards, and nothing outlives a card. Within one layout
+the key still pays: a door change re-solves only the lights within its reach, and colour, brightness
+alpha and selection never re-solve. The origin is keyed exactly, not rounded to whole pixels, so the
+key is right on its own whether or not a clear runs. (A slot record keeps its polygon alive after the
+store has evicted it, so what one card can reference is 2048 stored plus up to 4097 slot records; both
+go at the same six places.)
+
+`_wallGeomVersion` is an FNV-1a hash of the wall coordinates rather than a counter, because the editor calls `setConfig` on every keystroke. Scheduling is rAF **plus a 250ms setTimeout backstop**: a hidden document may never run the rAF, and the pending-handle guard would otherwise deadlock every later request.
+
+**A draw repaints only what changed.** `_renderLightField` keeps the finished draw's fills in
+`_fieldPrev`. The next in-card draw repaints only the device-pixel union of the bounds of the fills
+that changed, appeared or went (`_fieldDirtyRect`), and paints nothing when none did. It does this only
+when the canvas, the config OBJECT (setConfig always builds a new one), the occluder record and a
+global key are all unchanged. The global key is backing size, dpr, rect, `_fieldGen`,
+`_wallGeomVersion`, door key, rotation, `document.hidden` and the walls' colour as the field resolves
+it NOW: a CSS system colour (`CanvasText`) follows the card's `color-scheme` and `currentColor` its
+text colour, both can change under an unchanged config (a theme switch, or the style pass that lands
+just after the first draw), and a full repaint picks that up on every wall.
+
+`lighter` rounds to 8 bits after every fill, so the rectangle has to receive the fills a full repaint
+would give it, in the same order. `_paintFieldRegion` draws them on a full-size scratch canvas at the
+same device coordinates, CLIPPED to the rectangle (an integer device-pixel rect), then the walls
+unclipped, and copies the rectangle 1:1. The walls go onto the scratch in the colour the FIELD
+resolved: the scratch is not in the document, so `CanvasText` under a dark scheme would be black there
+and white on the field. It declines in favour of a full repaint when the fills meeting the rectangle
+cost more than 85% of all fill area.
+
+**The fill clip is a declared look change, not an exact repaint.** Unclipped, the rectangle matched a
+full repaint exactly (0 differing pixels over 7 rectangles, GPU and software canvas). Under the clip
+the same fills come out up to **16 premultiplied levels** (out of 255) off a full repaint. Measured in
+Chrome against the unclipped build over 711 lockstep steps (25 runs of 11-77 steps, GPU and
+software canvas, dpr 1.25-3): about 90.5% of the differing pixels are 1 level off and 97.4% within 2;
+the largest sit on polygon and shadow edges (up to 16) and within a pixel of a wall (up to 13), while fill
+interiors stay within 3. The maximum was 16 on the software canvas and 9 on the GPU canvas. Every
+differing pixel was inside a rectangle repainted since the last full repaint, and none survived one.
+The SIZE does not build up over successive partial repaints: each refill clears its rectangle and
+composes it afresh, so a pixel holds what the last refill covering it left (a single refill already
+reached 12 levels on the software canvas and 9 on the GPU one). The AREA does: the rectangles
+accumulate until the next full repaint, so up to ~2,500 device pixels differed at once (median ~540
+in a step that differed). A pixel keeps its difference until a full repaint reaches it, at most
+`FIELD_PARTIAL_MAX` painting draws later. In exchange a software raster fills the rectangle rather
+than each fill's whole area. The walls are never clipped (a clip moved their strokes by up to 91
+levels), and the scratch stays full size (a rectangle-sized one shifts the gradients' dither).
+
+**At most `FIELD_PARTIAL_MAX` (32) partial repaints in a row.** On one backend a partial repaint
+differs from a full one only by the clip's own difference above. Chrome can also move the field or
+the scratch alone between GPU and software raster (memory pressure, a lost GPU process) without the
+card seeing it; the two then rasterise the same fills up to 13 levels apart, a seam at the
+rectangle's edge. `_fieldPrev.partials` counts the partial repaints since the last full one, and the
+next painting draw after 32 repaints in full, so the clip's difference and such a seam both last 32
+painting draws at most. The count is NOT reset when the scratch is re-created (after 30 s without a
+partial repaint, §8f): on a quiet wall tablet that is most updates, and re-basing there would make
+them full repaints.
+
+Always a full repaint, exactly as before:
+
+- the editor canvas and wall mode, because hover, handles and selection are not in the key;
+- a first draw;
+- any size assignment, since `_sizeFieldCanvas` bumps `_fieldGen`;
+- `contextrestored`, which bumps `_fieldGen`;
+- a lost context;
+- every draw that changes something while the document is hidden, and the first draw after it shows
+  again (the `visibilitychange` handler bumps `_fieldGen`). While the page is hidden
+  `_renderLightField` never takes the partial path, so a card in a background tab repaints each
+  change in full, as v1.56.3 did, and nothing re-creates the scratch the hide dropped (§8f); the
+  first hidden draw would be full anyway, since `document.hidden` is in the key. A hidden draw that
+  changes nothing still paints nothing (v1.56.3 repainted it in full; the pixels are the same while
+  the canvas keeps its content). Chrome may move a hidden canvas between GPU and software raster, the
+  same fills differ by up to 13 levels between the two, and a platform may drop a hidden canvas's
+  content. A card that drew nothing while hidden still has its pre-hide key, so without the bump it
+  would patch a canvas that may no longer hold that draw;
+- a change in what the walls' colour resolves to;
+- the next painting draw after 32 partial repaints;
+- a selection change that dims every light.
+
+`_fieldPrev` is cleared at the start of every draw and stored only after it succeeds, so a throw can
+never leave a half-painted canvas trusted.
+
+Per draw, the door states are walked once, not once per light. Colours are memoised in `_fieldRGB`.
+Each fill slot keeps its `CanvasGradient` per context (`_fieldGradient`). Each solved polygon keeps its
+local bounds and a `Path2D`, weakly keyed (`_fieldPolyMeta`). The per-fill transform stays
+`save/translate/rotate/scale`: one precomputed `setTransform` rounds the matrix differently, and it
+moved up to 306 pixels by up to 6 levels on a ~60-light plan.
+
+`light_field.render_scale` (opt-in, 0.25-1, default 1 = off, no editor row) paints the pools into a
+buffer at that fraction of the backing store and stretches it over the canvas; the walls are then
+stroked at full resolution (`_paintFieldScaled`). At 0.5 a whole draw costs about a quarter of a
+full-resolution one, so partial repaints do not apply at a reduced scale; the nothing-changed skip
+still does. The shadow edges soften: up to 30 premultiplied levels at 0.5, energy within 0.01%. That is
+why it is not tied to `quality` and is never on by default. Wall mode and the editor ignore it. A
+number above 0 is clamped to [0.25, 1]; anything else (absent, null, '', 0, negative, junk) means 1.
+Turning it off again releases the buffer at the next in-card draw.
 
 The occluder reach bound is `em.footprintMaxR` (computed once in `_getFieldEmitter`), NOT a hard-coded `SQRT2`: that constant is right for the trapezoid/rectangle footprints but `_normalizeCustomShape` clamps `custom_shape` radii to `[0, 2]`, so a `shape: custom` footprint reaches further and any wall between `SQRT2` and its real radius was culled while the sweep still drew out to it.
 
@@ -1771,7 +2166,7 @@ plan no longer sits in a band of empty backdrop, and the hint line carries `widt
 so its max-content width does not set the dialog's — without that a 1:2 plan got a 916px dialog around
 a 287px stage.
 
-**The modal has two modes.** `_wallEditorMode` is `'walls'` or `'lights'`, arriving on the `spatial-card-wall-mode` event's `mode` field and switchable from the header. In lights mode the canvas light handles become the subject: bigger, labelled, and hit-tested by `_hitTestLightOnStage` (they are canvas drawings, not DOM markers, so hit testing is ours). Dragging writes `_config.positions` and commits on pointerup over the EXISTING `spatial-card-positions-changed` channel the editor already listens on, so no new protocol. Positions feed the field's emitter, so a drag clears `_fieldOccluders` and `_visPolyCache`.
+**The modal has two modes.** `_wallEditorMode` is `'walls'` or `'lights'`, arriving on the `spatial-card-wall-mode` event's `mode` field and switchable from the header. In lights mode the canvas light handles become the subject: bigger, labelled, and hit-tested by `_hitTestLightOnStage` (they are canvas drawings, not DOM markers, so hit testing is ours). Dragging writes `_config.positions` and commits on pointerup over the EXISTING `spatial-card-positions-changed` channel the editor already listens on, so no new protocol. Positions feed the field's emitter, so a drag clears `_fieldOccluders` and drops the card's solved polygons (`_dropFieldPolys`): every light of this card re-solves on the next draw, as before.
 
 ### 8c-i. Adding and removing lights in the full-size editor
 
@@ -2090,7 +2485,7 @@ Door edits ride the ordinary `update` delta with a `door` field; `undefined` mea
 
 **Doors.** A wall with an `entity` only occludes in one state. `_normalizeGlowWalls` stamps `_door: {entity, blocks_when}` onto every emitted segment (so a box/polyline door applies to all its sides), and `_wallBlocks(seg)` decides per frame. Domain semantics are explicit because "open" is spelled differently per domain and a door `binary_sensor` reads `on` when OPEN, so `blocks_when: closed` blocks on state `off`. Unavailable/unknown/missing entities BLOCK -- a plan springing a hole because a sensor dropped off the network is worse than one staying solid.
 
-Three places have to know, or the feature is inert: `_prepareOccluders` skips non-blocking walls AND includes `_wallDoorStateKey()` in its cache key; `_visibilityPolygonCached`'s key includes it too (a door change alters no geometry, so `_wallGeomVersion` alone would serve a stale polygon); and `_isRelevantHassChange` watches `_wallDoorEntities()`, without which `updateLights` never runs on a door change and nothing redraws at all. The legacy mask path filters and keys on it as well. `_drawFieldWalls` draws open doors dashed at reduced alpha.
+Three places have to know, or the feature is inert: `_prepareOccluders` skips non-blocking walls AND includes `_wallDoorStateKey()` in its cache key; `_visibilityPolygonCached`'s key includes the states of the doors within THAT light's reach (`_fieldDoorsInReach`), because a door change alters no geometry and the occluder token alone would serve a stale polygon; and `_isRelevantHassChange` watches `_wallDoorEntities()` (through `_watchedEntityIds()`, memoized on the `glow_walls` array's identity: every card-side wall edit, door included, commits a NEW array through `_commitWalls`), without which `updateLights` never runs on a door change and nothing redraws at all. `_fieldDoorsInReach` must stay the solver's own cull, number for number: the same local transform, the same reach bound and the same degenerate drop. A door the solver can see but the key cannot would be a stale shadow. So a door change re-solves only the lights within the door's reach, not every light on the plan. The legacy mask path filters and keys on it as well. `_drawFieldWalls` draws open doors dashed at reduced alpha.
 
 **Corners are joints.** `_wallJointsAt(point, rect)` collects every wall endpoint within 1.2 screen px of a point, and an endpoint drag moves all of them, so dragging the corner of a traced room does not tear it open. The dragged joint's wall indices go into `_wallDrawState.skip`, which `_snapWallPoint` accepts as a Set so the corner cannot endpoint-snap onto itself. A multi-wall drag commits as ONE `update-many` delta rather than N updates, so the editor writes history once and fires one `config-changed`; `_applyOneWallUpdate` resolves each item's index by geometry at the moment it is applied, which matters because exploding a box mid-batch shifts every later index.
 
@@ -2143,8 +2538,8 @@ not the §8c containing-block trap), and the blend group survives so projected l
 so one set of rules serves both surfaces and they cannot face different ways.
 
 **Three things must know, or the feature is subtly broken.** `_hashWalls` mixes in the rotation, because a
-turn changes every wall's SCREEN geometry while leaving config alone and `_visPolyCache`'s only key is that
-hash. `_viewAspectRatio` swaps an explicitly configured ratio, and `_applyBackgroundAspect`/`_wallEditorAspect`
+turn changes every wall's SCREEN geometry while leaving config alone, and `_prepareOccluders` caches the
+screen-space segments on that hash. The polygon store keys on those segments' content, so it follows them. `_viewAspectRatio` swaps an explicitly configured ratio, and `_applyBackgroundAspect`/`_wallEditorAspect`
 swap the ratio probed from the (unrotated) image file — without that the canvas keeps its old shape while
 its contents rotate into it, and percentages land sheared rather than turned. `getCardSize` reports the
 turned shape so masonry reserves the right rows.
@@ -2355,6 +2750,67 @@ would eventually repaint -- but it arrives through the callback's leading/traili
 with no `ResizeObserver` there is no observer at all. What fires nothing, both measured: re-observing
 the SAME element at the SAME size (1 -> 1), and a same-size DOM move with an existing observer.
 
+**The observer's first notification does not repeat the repaint.** Two full repaints come right
+before a fresh observer's first delivery: the connect's `_repaintCanvasLayers`, and an attached
+`_renderAll`'s `updateLights`. Each calls `_noteCanvasRepaint`, which records the canvas element, the
+field element, the canvas box and the number of the last field draw. In `_repaintCanvasLayers` it is
+the first statement, so its rect read takes the attach layout that `_placeFloatingControls` used to
+force: no extra layout (7 repaints at 6x: 477-488 ms, against 518-534 ms before). After `updateLights`
+the layout is already clean: 0-0.1 ms at 1x.
+
+`_renderLightField` numbers every draw of the card's OWN field (`_fieldDrawSeq`; never the full-size
+editor's canvas, which passes a `view`) and records the box it sized and drew it for
+(`_fieldDrawn = {w, h, seq}`), measured as `_planRect` measures it. The callback consumes the note
+first (`_takeCanvasRepaint`). It skips `_updateAllGlows` and `_requestLightFieldDraw` only when all of
+these hold:
+
+- the field has been drawn since the note (a newer `seq`). The rAF that draws runs before
+  ResizeObserver delivery in the same rendering update;
+- that draw was for the very box the note saw;
+- the notification is for that box too.
+
+So the backing store is known to hold a draw for the box being reported. A box that changes and
+changes back within one frame (A at the note, B when the frame's draw runs, A again at delivery) takes
+the full pass and is redrawn at A, exactly as before.
+
+**Walls in a `wall_color` still get one more field draw.** When `light_field.wall_color` is set and
+the walls are drawn (`show_walls: 'always'`, or wall mode), a skipped notification still calls
+`_requestLightFieldDraw()` (not `_updateAllGlows`). The canvas resolves that colour against its own
+element, so a CSS system colour (`CanvasText`, ...) follows the element's `color-scheme`. A fresh
+canvas, which every mount, attached `_renderAll` and attached setConfig makes, is first drawn before
+the style pass that gives it its computed scheme, so under a dark scheme that draw strokes the walls in
+the LIGHT scheme's colour. The repeat draw the skip drops ran after that style pass and put them right.
+Without the extra draw, a page set to `color-scheme: dark` with `wall_color: CanvasText` kept 99,896 px
+of wall in the light-scheme colour (a ~60-light plan, software canvas) after each of those three paths,
+until the next field draw for any reason, which on a quiet wall tablet can be hours. With it: 0 px. The
+test is on the config, not on the colour, so a literal `wall_color` (`#ff0000`) gets the draw too; the
+field's draw key includes the resolved wall colour (§8), so that draw paints only when the colour
+changed. A config without `wall_color` (the default grey is a literal) keeps the whole saving.
+
+It still runs `_syncRooms` and `_placeFloatingControls`. The skipped pair was a second full field
+draw per load, move and attached re-render. On a config without `wall_color`, field draws went from 2
+to 1 at load, from 6 to 3 over three moves, and from 6 to 3 over three setConfigs. Over six move,
+resize and setConfig cases the field pixels hash identically to before.
+
+Anything else takes the full pass: no note, a replaced element, a draw that has not run yet, or one
+made for another box. The dedupe cannot stand in for the repaint: without `_repaintCanvasLayers` there
+is no note, so the notification takes the debounced full pass exactly as described above.
+`abRemount` still proves the delta, and `observerTally` is still 1/1/1/1.
+
+**Legacy glows are deduped too whenever the field canvas exists for the walls**
+(`light_field.show_walls: 'always'`, or wall mode): the note needs only a field element, and the
+wall-only draw is numbered like any other. The `_updateAllGlows` the skip drops then repeats the one
+the noted repaint already ran at the same box, so every value is identical, but `_updateGlow` runs
+once after a mount instead of twice. That changes the ORDER of the declarations in each `.light-glow`'s
+`style.cssText` until the next full glow pass: `mask-size` trades places with the declaration after it
+(`border-radius`, or `clip-path` on a clipped shape) on about four glows in five. Every value is the
+same, so nothing renders differently, but a harness that hashes raw cssText must sort the declarations
+first. A legacy-glow card with no field canvas has no note and is unchanged.
+
+A skipped notification is not a leading edge either: `_glowResizeLast` is left alone, so a real resize
+in the next 250 ms paints at once rather than on the 150 ms trailing timer. Resizing 5-10 frames after
+a move now repaints in 21-28 ms with 2 draws, against 158-159 ms and 3 draws before.
+
 **Measure this in a foreground tab.** A background tab runs no rendering steps, so ResizeObserver
 never delivers and rAF never fires; an earlier pass measured zero callbacks for everything and drew
 the opposite conclusion. It is also why `_requestLightFieldDraw`'s 250ms `setTimeout` backstop beside
@@ -2363,6 +2819,82 @@ the rAF is not redundant.
 Template subscriptions had the identical shape -- `_unsubscribeTemplates()` in teardown with
 `_subscribeTemplates` only in `_renderAll` -- so a move froze every `type: template` canvas element at
 its last value, permanently. Rebuilt on connect, gated on the card actually having template elements.
+
+`disconnectedCallback` also zeroes the field's two off-screen canvases through
+`_releaseFieldBuffers()` (the scratch a partial repaint composes on, and the `render_scale` buffer,
+which also goes at the first in-card draw after the option is turned off), and drops every polygon the
+card solved with the last draw's fills (`_dropFieldPolys()`, `_fieldPrev = null`). A reconnect
+therefore re-solves its lights, as it always did. The incremental painter compares against what it
+last painted, so `_sizeFieldCanvas` bumps `_fieldGen` on every size assignment, including the 0x0 to
+real size a reconnect's first draw makes: that draw is always a full repaint.
+
+**The scratch canvas is a second backing store the size of the field** (~10 MB at the 2.6 Mpx cap).
+The first partial repaint creates it (`_fieldScratchCanvas`), and it goes:
+
+- `FIELD_SCRATCH_IDLE_MS` (30 s) after the last partial repaint while the page can be seen;
+- at once when the page hides (the hidden branch of `visibilitychange`), its timer with it;
+- at teardown (`_releaseFieldBuffers`);
+- before the field's backing store changes size: `_sizeFieldCanvas` releases it BEFORE assigning the
+  new width and height, so the old scratch and the new field never coexist (the editor's own canvas
+  does not touch it).
+
+`FIELD_SCRATCH_HIDDEN_MS` (2 s) stays as a guard only: `_armFieldScratchRelease` uses it if its check
+ever finds the page hidden. No partial repaint runs while the page is hidden (§8) and the hide drops
+the scratch and its timer, so the check can meet a hidden page only if the page hid without that
+handler running; in a conforming browser it is unreachable. It is kept because removing it would
+save nothing.
+
+One timer (`_armFieldScratchRelease`) re-arms itself for what is left, so a partial repaint costs a
+clock read, not a clearTimeout/setTimeout pair. At 2 s a wall tablet whose updates arrive further
+apart re-allocated it on every update. Keeping it changes no pixel: `_paintFieldRegion` clears the
+rectangle, redraws everything meeting it and copies only it. Because it is kept, nothing may leave
+state on its context: the clipped fills run inside `try { ... } finally { sctx.restore(); }`, so a
+throw in the clip's set-up, or in a fill before that fill's own `save()`, cannot leave the save and
+the clip behind for the next repaint's clear and wall strokes. The error still propagates. The one
+`restore()` does NOT cover a throw inside `_fillFieldPolygon` after its own `save()`
+(`_fieldGradient`, `_fieldPolyMeta`, the path): it pops the fill's save, and the region's clip stays
+on the scratch. That draw latches `_fieldFailed` (the classic glow takes over until a `setConfig`
+clears it), and the clip goes with the scratch at its next release: the hide, teardown, 30 s idle,
+or the resize the recovering `setConfig`'s first draw makes, its new canvas starting at 300x150. It
+reaches a later partial repaint only if the field's backing store is exactly 300x150 and the
+`setConfig` comes within 30 s on a visible page (shown in node models; no such throw seen in use).
+
+A card on a HIDDEN page is not held (below), so it keeps drawing, but never partially: every hidden
+draw that changes something repaints in full, exactly as v1.56.3 did (§8), so nothing allocates the
+scratch while the page is hidden, however far apart the updates come. A partial repaint there would
+re-create the field-sized scratch the hide had just dropped, for a page nobody can see, on every
+update more than 2 s after the last. The first draw after the page shows again is full too, so the
+scratch comes back only with a partial repaint on a visible page.
+
+**Nothing is redrawn for a card that is off the page.** HA keeps assigning hass to a card it has
+REMOVED: hui-card's visibility conditions and screen-size rules detach the element and keep feeding
+it, and each relevant assignment ran the whole `updateLights` pipeline for nobody (15 updates cost
+248.7 ms at 6x). `_holdHassWhileUnseen`, the first statement of `set hass`, returns early while the
+card is detached. It never holds the first hass, which builds the DOM.
+
+- `_hass` still becomes the newest object, so anything that does run, a service call or a setConfig
+  render included, sees current state.
+- `_hassShown` keeps the last hass the DOM shows.
+- `_releaseHeldHass` replays everything held as ONE `set hass`, diffed from `_hassShown` to the
+  newest, from `connectedCallback` just before `_repaintCanvasLayers`, so the repaint draws the same
+  state the markers show.
+- An assignment that arrives first restores `_hassShown`, so it becomes that one update.
+
+A card in a HIDDEN tab is still on the page and is not held: it applies every update, and its field
+draws through the 250 ms backstop, as it always did, so a screenshot tool or probe that reads a
+background page sees current state. Measured on the hold's first version at 1x: 15 detached updates
+ran 0 `updateLights` (15 before); the reattach ran 1 `updateLights` and 1 field draw (2 before). A
+setConfig while held renders from the newest hass, so the release then repeats one idempotent
+`updateLights`. While held the card keeps two hass objects alive.
+
+Two node tests pin this section against the shipped file (`node .harness/<name>.test.js`):
+`offpage-lifecycle.test.js` (the hold, a hidden tab not held, the per-card room geometry and polygon
+store and their bounds, and every level `_dropFieldPolys` empties) and `field-scratch.test.js` (the
+scratch's 30 s limit and the 2 s guard, the hide, teardown and resize releases, the clipped fills of
+`_paintFieldRegion`; K8, a fill that throws before its own `save()` leaves no save or clip on the
+kept scratch and the error still propagates; K9, on the real pipeline and a synthetic 12-light
+plan, no partial repaint and no scratch while the page is hidden, each hidden draw op for op a
+fresh card's full repaint, and a full first draw after it shows).
 
 ## 8g. The grid is editor chrome
 
@@ -2399,9 +2931,13 @@ This exists because `--label-bg` is structurally translucent in the default `the
 
 **Dimming never goes on `.light` itself.** Group `opacity` (and `filter`) on the marker composites its ENTIRE subtree, label included, so an opaque label background is powerless against it — an off light at `opacity: 0.55` renders its solid label at 55% and a neighbouring lamp's projected light shows straight through the name. The off / selected-off / unavailable / has-selection states therefore set `--light-dim` and `--light-desat` tokens, consumed by `.light::before`, `::after`, `.light-glow`, `.light-halo` and `.light-icon` — never by `.light-label` or `.light-status-badge`.
 
-`filter` is deliberately NOT applied to the icon by that shared rule: `.light > .light-icon` (two classes) would outrank the icon's own `.light-icon-mdi` outline chain (one class) and wipe it, so icons dim by opacity only and `has-selection` sets a `--light-dim` as well as a `--light-desat` to compensate.
+`filter` is deliberately NOT applied to the icon by that shared rule: `.light > .light-icon` (two classes) would outrank the icon's own one-class `.light-icon-mdi` drop-shadow (standard mode; the icon modes' rules carry three classes, set `filter: none` and outline with a stroke) and wipe it, so icons dim by opacity only and `has-selection` sets a `--light-dim` as well as a `--light-desat` to compensate.
 
-Icon glyphs in icon-only / minimal-ui are tinted `var(--light-color)`, i.e. the light's own colour, so they sit at zero contrast in the middle of that light's own pool. Stacked zero-offset `drop-shadow`s give them a tight dark outline (SVG cannot take `text-stroke`); literal colours, never `var()`-resolved, because iOS clips and caches those.
+Icon glyphs in icon-only / minimal-ui are tinted `var(--light-color)`, i.e. the light's own colour, so they sit at zero contrast in the middle of that light's own pool. An SVG STROKE gives them a tight dark outline (since v1.57.0). `stroke` (`rgba(0,0,0,0.9)`; `0.55` on a minimal-ui glyph that is not lit), `stroke-width: 10%`, `stroke-linejoin: round` and `paint-order: stroke fill` are set on the `ha-icon` host and INHERIT through its shadow root to the glyph's path; `paint-order` paints the fill over the inner half of the stroke. The width is a PERCENTAGE because SVG resolves it against the glyph's own viewBox: 2.4 units in a 24-unit MDI box (~1.6px of outline at the default 32px icon, scaling with `--icon-scale`), and the same proportion for an iconset drawn in a 512-unit box, where a fixed `2.4px` was a hairline. It replaced stacked `drop-shadow`s (in icon-only and on a lit minimal-ui glyph, two zero-offset ones plus a soft 1px drop; on an unlit minimal-ui glyph, a soft drop and a 2px halo), and each drop-shadow is an offscreen layer plus a blur per icon in every raster of the tiles it sits in -- the largest GPU-process cost of a selection on a ~60-light plan (GPU tile raster per tap ~90-165ms -> ~20ms at 1x).
+
+It is a declared look change, and not only at the edge. The soft dark halo the shadows drew round each glyph is now a crisp line with nothing beyond it. On an UNLIT glyph the fill is translucent, so the stroke's inner half shows through it as a faint dark band just inside every edge; that band is kept on purpose (an opaque fill for unlit glyphs was the alternative, and was declined). And thin-line glyphs change most: a gap narrower than the stroke closes up dark, and on an unlit outline-style glyph each line reads as a darker, double-edged one. Literal colours, never `var()`-resolved, as with the shadows before them (iOS clipped and cached those).
+
+**In the icon modes the selection ring does not animate** (since v1.57.0). `.light.icon-only::before, .light.minimal-ui::before { transition: none; }`. There the `::before` ring IS the selection, and its `border-width` / `background-color` transition ran on the main thread for 200ms at every selection change -- a layout property and a repaint every frame, re-rastering the icons around the marker (a trace lists the four `border-*-width` transitions as `compositeFailed`). Measured at 1x, one deselect: `minimal_ui` 16-17 main frames, 28-30 paints and 13-14 tile rasters with it, 7-8 / 4 / 3 without; `icon_only_mode` 10-12 paints -> 4 and 14 tile rasters -> 2 (75ms -> 23-26ms of GPU raster), a reselect 13-15 tile rasters -> 3 (150-180ms -> ~30ms). An opacity keyframe on the selected ring was tried as the compositor-friendly version and still ran on the main thread (15 frames, 10 layouts per reselect), so the ring now arrives and leaves in one frame; the settled frame is byte-identical. The same goes for the one other change that list carried in these modes: a selected marker's tint stepping between its on and off shades (8% vs 10-12% accent) when the light switches. `inset` never changes anywhere (the room-pending ring is an `outline`). Standard mode keeps its `background-color` fade, which there is the light's own colour, not the selection, and its ring is a box-shadow that never transitioned.
 
 **A per-entity off colour has to beat the off-icon default, and only that.** The two icon modes
 hardcode a legible neutral for an off glyph -- `rgba(255,255,255,0.6)` for icon-only, `0.55` for
@@ -2444,8 +2980,14 @@ setConfig(config)
   └─ if hass already set: _renderAll()
 
 set hass(hass)
+  ├─ _holdHassWhileUnseen(): card detached (never the first call)
+  │    -> _hass = newest, _hassShown = last hass the DOM shows, return
   ├─ first time: _renderAll()
-  └─ otherwise + relevant change: updateLights()
+  ├─ otherwise + relevant change (diffed from _hassShown if one was held): updateLights()
+  └─ otherwise: _refreshEntityIcons() while !_iconsSettled
+
+connectedCallback (before _repaintCanvasLayers)
+  └─ _releaseHeldHass(): ONE set hass, from _hassShown to the newest
 
 _renderAll()
   ├─ _cancelActiveInteractions()
@@ -2456,18 +2998,23 @@ _renderAll()
   ├─ _attachEventListeners()
   ├─ _updateControlValues() (initial)
   ├─ updateLights()
+  ├─ _noteCanvasRepaint() (attached only: the observer's first notification may skip glows + field)
   ├─ _refreshEntityIcons()
   ├─ _updateSeparatorVisibility() (rAF)
   └─ _subscribeTemplates() (with generation guard)
 
 updateLights()
-  ├─ Per .light: color, on/off, selected, unavailable + badge
+  ├─ Per .light whose state object or selected flag changed (_markerPaint):
+  │    color, on/off, selected, unavailable + badge
+  ├─ _syncRooms()  (room class sweeps skipped while their key is unchanged)
   ├─ _getControlContext() + _updateControlValues()
+  ├─ .visible on the panels (dropping it from the floating one opens the fit window, _cfFitUntil)
   ├─ _refreshColorPresets()
-  ├─ _refreshEntityIcons()
+  ├─ _placeFloatingControls()  (fits while .visible, or until the hiding fade's window ends)
+  ├─ _refreshEntityIcons()  (only while !_iconsSettled)
   ├─ _updateCanvasElements()
   ├─ _updateAllGlows()
-  └─ _repositionLabels()
+  └─ _repositionLabels()  (returns before measuring when no label shows)
 ```
 
 ---
@@ -2477,6 +3024,8 @@ updateLights()
 - `SpatialLightColorCard.RGB_COLOR_MODES` — `Set` of color modes that mean "user picked an RGB color" (`hs`, `rgb`, `xy`, `rgbw`, `rgbww`).
 - `SpatialLightColorCard.COLOR_TOLERANCE = 30` — sRGB Euclidean distance for live-color dedup and active-preset matching.
 - `SpatialLightColorCard.TEMP_TOLERANCE = 100` — Kelvin tolerance for temperature dedup and matching.
+- `SpatialLightColorCard.FIELD_PARTIAL_MAX = 32` — partial repaints of the light field in a row before the next painting draw repaints in full (§8).
+- `SpatialLightColorCard.FIELD_SCRATCH_IDLE_MS = 30000` / `FIELD_SCRATCH_HIDDEN_MS = 2000` — how long the partial painter's scratch canvas may sit unused while the page can be seen; the hidden limit is a guard only, since no partial repaint runs while the page is hidden (§8f).
 
 ---
 
@@ -2524,13 +3073,18 @@ before looking at a single frame.
 **The encoder retimes, as the storyboard declares in `result.cuts`, keyed to its marks** (whose `wall`
 is the screencast's own clock): `ramp` plays both lasso strokes 4x fast (they are DRAWN at quarter
 speed -- the README caption says so -- so the card's own animations in those windows, the band's
-marching dash, the drag-start fade and the rings as lights join, run 4x too), and `still` caps every mid-chapter still at 0.8 s. A held frame means
+marching dash (stepped since v1.57.0: ~15 changes a second at 1x) and the drag-start fade, run 4x too; the selection rings no longer animate in the icon modes, they arrive in one frame), and `still` caps every mid-chapter still at 0.8 s. A held frame means
 nothing changed -- the screencast sends no frame for a still page -- so that cut cannot make anything
 jump (a near-still run of tiny changes, like a fading halo, is not capped). The GIF is then ROTATED to
 open 0.4 s into the outro: a GIF that is not playing (GitHub pauses them for visitors with reduced
 motion) shows its first frame, and that should be the finished house, not the loop dip's #111. The MP4
 is not rotated (it has the same ramp and cuts). Take 25 (shipped): 61.6 s, GIF 10.5 MB at 1100 px,
 MP4 2.30 MB; the loop dip is 0.25 s each way.
+
+**Take 25 predates v1.57.0's look**, and was not re-recorded for it. It shows the icons' old
+drop-shadow outline (now a crisp stroke, with a faint dark band inside an unlit glyph, §8a), a gliding
+lasso dash (now stepped, §4) and selection rings that fade (now instant in the icon modes, §8a). A
+re-record would show all three.
 
 Traps, each hit once:
 - **Touch, because of the mouse's hover.** With a mouse, leaving a light or a floor crosses some room

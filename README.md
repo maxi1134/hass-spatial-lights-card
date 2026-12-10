@@ -167,6 +167,7 @@ light_field:
 | `ambient_reach` | `2.5` | Reach multiplier for that pass |
 | `quality` | `auto` | `auto`, `low`, `medium`, `high` &mdash; backing-store resolution |
 | `max_pixels` | `2600000` | Backing-store budget in device pixels |
+| `render_scale` | `1` | Opt-in, `0.25`&ndash;`1`. Paints the light at that fraction of the backing store's resolution and stretches it over the plan; walls stay sharp. `1` = off |
 | `show_walls` | `auto` | `auto` (only while drawing), `always` (also on the live dashboard), `never` |
 | `wall_color` / `wall_width` | grey / `2` | Appearance of the drawn wall outline &mdash; see [Wall colour](#wall-colour) |
 
@@ -190,8 +191,17 @@ geometry, and softening those is what `samples` / `source_radius` do. Set
 Cost is modest: 12 lights against 30 wall segments with 5-sample soft shadows
 measures ~6.5 ms for a full solve and ~1.1 ms once the visibility polygons are
 cached. They are keyed on geometry only, so colour and brightness changes never
-re-solve. The card falls back to the original renderer if a 2D canvas is
-unavailable.
+re-solve. A change to one light repaints only the part of the plan it lights. The
+card falls back to the original renderer if a 2D canvas is unavailable.
+
+**On a slow tablet.** A wall tablet is usually the slowest screen in the house,
+and the light field is the heaviest thing this card draws. If yours struggles, try
+`render_scale: 0.5`. It paints the light pools at half resolution and stretches
+them over the plan &mdash; about a quarter of the fill work &mdash; while the walls
+stay sharp. The price is softer shadow edges, most visible where a door gap throws
+a hard shadow, which is why I left it off unless you ask for it. `quality: low` is
+the other lever: it drops the whole canvas, walls included, to one device pixel
+per CSS pixel.
 
 ### Sizes: percent, not pixels
 

@@ -71,7 +71,10 @@ const snap=(t0)=>{
     op:Math.round(parseFloat(cs.opacity)*100)/100,
     cls:['visible','auto-placed','selecting','dragged'].filter(k=>p.classList.contains(k)).join(' '),
     cf:(p.style.getPropertyValue('--cf-x')||'-')+','+(p.style.getPropertyValue('--cf-y')||'-'),
-    anims:p.getAnimations().map(a=>a.transitionProperty||a.animationName).sort().join(','),
+    // A CSSTransition names its property, a CSSAnimation its name; a script
+    // animation (the slide: el.animate(..., {id: 'cf-slide'})) has neither, so
+    // it is listed as '#'+id -- without this it vanished from the list.
+    anims:p.getAnimations().map(a=>a.transitionProperty||a.animationName||('#'+(a.id||'?'))).sort().join(','),
   };
 };
 // Sample before and after `act`, every 16ms, for `ms` milliseconds.
@@ -159,7 +162,7 @@ window.retireHidden=async function(){
   const t0=performance.now();
   await sel(['light.garage']); const first=snap(t0);
   return {dropped:line(dropped), first:line(first), firstOffTarget:offTarget(first),
-    slides:/left|top/.test(first.anims)};
+    slides:/left|top|cf-slide/.test(first.anims)};
 };
 
 // Run one probe against HEAD and the working copy, side by side.

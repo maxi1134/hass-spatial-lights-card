@@ -16,7 +16,7 @@ class SpatialLightColorCard extends HTMLElement {
    * console on load, because "is the browser serving a cached copy?" is
    * otherwise unanswerable and wastes a debugging round trip every time.
    */
-  static BUILD = 'v1.56.3 (fork-maxi1134)';
+  static BUILD = 'v1.57.0 (fork-maxi1134)';
   // Accepted values for background_image.rendering (CSS image-rendering).
   static IMAGE_RENDERING_MODES = ['auto', 'smooth', 'high-quality', 'crisp-edges', 'pixelated'];
 
@@ -181,44 +181,63 @@ class SpatialLightColorCard extends HTMLElement {
   static lassoEnclosure(points, w, h) {
     const N = SpatialLightColorCard.LASSO_GRID;
     const sx = N / Math.max(1, w), sy = N / Math.max(1, h);
-    const cell = (x, y) => {
-      const cx = Math.min(N - 1, Math.max(0, Math.floor(x * sx)));
-      const cy = Math.min(N - 1, Math.max(0, Math.floor(y * sy)));
-      return cy * N + cx;
-    };
+    const cellX = (x) => Math.min(N - 1, Math.max(0, Math.floor(x * sx)));
+    const cellY = (y) => Math.min(N - 1, Math.max(0, Math.floor(y * sy)));
     const ON = 1, OUT = 2;
     const g = new Uint8Array(N * N);
     // The outline, including the closing segment -- the same one the drawn
-    // path closes itself with, so the barrier is what is on screen.
+    // path closes itself with, so the barrier is what is on screen. The box
+    // of cells it occupies is tracked on the way.
+    let x0 = N, x1 = -1, y0 = N, y1 = -1;
     for (let i = 0; i < points.length; i++) {
       const a = points[i], b = points[(i + 1) % points.length];
       const steps = Math.ceil(Math.max(
         Math.abs((b[0] - a[0]) * sx), Math.abs((b[1] - a[1]) * sy))) + 1;
       for (let k = 0; k <= steps; k++) {
         const t = k / steps;
-        g[cell(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)] = ON;
+        const cx = cellX(a[0] + (b[0] - a[0]) * t);
+        const cy = cellY(a[1] + (b[1] - a[1]) * t);
+        g[cy * N + cx] = ON;
+        if (cx < x0) x0 = cx;
+        if (cx > x1) x1 = cx;
+        if (cy < y0) y0 = cy;
+        if (cy > y1) y1 = cy;
       }
     }
-    const stack = [];
-    for (let i = 0; i < N; i++) {
-      for (const c of [i, (N - 1) * N + i, i * N, i * N + N - 1]) {
-        if (g[c] === 0) { g[c] = OUT; stack.push(c); }
-      }
-    }
-    while (stack.length) {
-      const c = stack.pop();
+    // No line, nothing sealed: the whole grid would flood.
+    if (x1 < 0) return () => false;
+    // The flood runs inside the outline's box grown by one cell, seeded from
+    // that box's rim, rather than over all N x N cells from the plan's edge.
+    // Same answer: a cell outside the box reaches the edge in a straight line
+    // (nothing outside it is line), and any path from the edge into the box
+    // crosses its rim. A lasso round one room floods a few hundred cells
+    // instead of all 16384 every frame: 9.9 -> 1.4 ms over the frames of a
+    // 120-point lasso at 1x.
+    const bx0 = Math.max(0, x0 - 1), bx1 = Math.min(N - 1, x1 + 1);
+    const by0 = Math.max(0, y0 - 1), by1 = Math.min(N - 1, y1 + 1);
+    const stack = new Int32Array((bx1 - bx0 + 1) * (by1 - by0 + 1));
+    let sp = 0;
+    const seed = (c) => { if (g[c] === 0) { g[c] = OUT; stack[sp++] = c; } };
+    for (let cx = bx0; cx <= bx1; cx++) { seed(by0 * N + cx); seed(by1 * N + cx); }
+    for (let cy = by0; cy <= by1; cy++) { seed(cy * N + bx0); seed(cy * N + bx1); }
+    while (sp) {
+      const c = stack[--sp];
       const cx = c % N, cy = (c / N) | 0;
-      if (cx > 0 && g[c - 1] === 0) { g[c - 1] = OUT; stack.push(c - 1); }
-      if (cx < N - 1 && g[c + 1] === 0) { g[c + 1] = OUT; stack.push(c + 1); }
-      if (cy > 0 && g[c - N] === 0) { g[c - N] = OUT; stack.push(c - N); }
-      if (cy < N - 1 && g[c + N] === 0) { g[c + N] = OUT; stack.push(c + N); }
+      if (cx > bx0 && g[c - 1] === 0) { g[c - 1] = OUT; stack[sp++] = c - 1; }
+      if (cx < bx1 && g[c + 1] === 0) { g[c + 1] = OUT; stack[sp++] = c + 1; }
+      if (cy > by0 && g[c - N] === 0) { g[c - N] = OUT; stack[sp++] = c - N; }
+      if (cy < by1 && g[c + N] === 0) { g[c + N] = OUT; stack[sp++] = c + N; }
     }
     // Strictly 0: neither reached from outside NOR occupied by the line. A
     // point whose cell the line passes through gets no opinion from here and
     // falls back to the winding test, which is exact -- so cell size never
     // costs precision at the boundary, only inside a pocket, where a light is
-    // nowhere near the edge anyway.
-    return (x, y) => g[cell(x, y)] === 0;
+    // nowhere near the edge anyway. Outside the box is outside, as above.
+    return (x, y) => {
+      const cx = cellX(x), cy = cellY(y);
+      if (cx < bx0 || cx > bx1 || cy < by0 || cy > by1) return false;
+      return g[cy * N + cx] === 0;
+    };
   }
 
   static pointInPolygon(x, y, pts) {
@@ -256,6 +275,20 @@ class SpatialLightColorCard extends HTMLElement {
   /** From this many covered rooms on, outlines thin out instead of painting
    *  the house -- what Ctrl+A or a big lasso would otherwise do. */
   static ROOM_MANY = 4;
+  /** `map.get(key)`, or `make()` stored under it. Past `cap` entries the
+   *  least recently used goes; a hit moves its key to the back. */
+  static _roomMemo(map, key, cap, make) {
+    let v = map.get(key);
+    if (v !== undefined) {
+      map.delete(key);
+      map.set(key, v);
+      return v;
+    }
+    v = make();
+    map.set(key, v);
+    while (map.size > cap) map.delete(map.keys().next().value);
+    return v;
+  }
 
   /**
    * The rooms a floor plan's walls make, worked out once and cached.
@@ -659,15 +692,42 @@ class SpatialLightColorCard extends HTMLElement {
    */
   static roomOutline(geom, labels) {
     const GW = geom.W, GH = geom.H, glab = geom.lab;
-    const want = new Set(labels);
     // Work in the room's own bounding box (plus the closing margin), not the
     // whole plan: the grid is ~140k cells and a room is a few thousand, so
     // this is the difference between ~70 ms and ~7 ms for a whole plan.
+    // Every label's box comes from ONE pass over the grid, kept on the
+    // geometry (which never changes once cut): finding each room's box with
+    // its own pass was 11 x 142k Set lookups on an 11-room plan. Label 0,
+    // the walls, gets a box too, so any label list selects exactly the cells
+    // a Set of it would.
+    const nLab = geom.n;
+    let boxes = geom._labelBoxes;
+    if (!boxes) {
+      boxes = new Int32Array(4 * (nLab + 1));
+      for (let k = 0; k <= nLab; k++) { boxes[4 * k] = GH; boxes[4 * k + 1] = -1; boxes[4 * k + 2] = GW; boxes[4 * k + 3] = -1; }
+      for (let r = 0, i = 0; r < GH; r++) {
+        for (let c = 0; c < GW; c++, i++) {
+          const o = 4 * glab[i];
+          if (r < boxes[o]) boxes[o] = r;
+          if (r > boxes[o + 1]) boxes[o + 1] = r;
+          if (c < boxes[o + 2]) boxes[o + 2] = c;
+          if (c > boxes[o + 3]) boxes[o + 3] = c;
+        }
+      }
+      geom._labelBoxes = boxes;
+    }
+    // Anything that is not a label of this grid matches no cell, as before.
+    const want = new Uint8Array(nLab + 1);
     let r0 = GH, r1 = -1, c0 = GW, c1 = -1;
-    for (let i = 0; i < GW * GH; i++) {
-      if (!want.has(glab[i])) continue;
-      const r = (i / GW) | 0, c = i - r * GW;
-      if (r < r0) r0 = r; if (r > r1) r1 = r; if (c < c0) c0 = c; if (c > c1) c1 = c;
+    for (const k of labels) {
+      if (!Number.isInteger(k) || k < 0 || k > nLab) continue;
+      want[k] = 1;
+      const o = 4 * k;
+      if (boxes[o + 1] < 0) continue;
+      if (boxes[o] < r0) r0 = boxes[o];
+      if (boxes[o + 1] > r1) r1 = boxes[o + 1];
+      if (boxes[o + 2] < c0) c0 = boxes[o + 2];
+      if (boxes[o + 3] > c1) c1 = boxes[o + 3];
     }
     if (r1 < 0) return [];
     const PAD = 3;
@@ -675,16 +735,19 @@ class SpatialLightColorCard extends HTMLElement {
     const W = c1 - c0 + 1 + 2 * PAD, H = r1 - r0 + 1 + 2 * PAD;
     let m = new Uint8Array(W * H);
     for (let r = r0; r <= r1; r++) {
-      for (let c = c0; c <= c1; c++) if (want.has(glab[r * GW + c])) m[(r - oy) * W + (c - ox)] = 1;
+      for (let c = c0; c <= c1; c++) if (want[glab[r * GW + c]] === 1) m[(r - oy) * W + (c - ox)] = 1;
     }
     const base = m;
+    // One 4-neighbour grow or shrink; outside the box reads as empty. Direct
+    // reads rather than an array of the four neighbours per cell.
     const step = (src, grow) => {
       const out = new Uint8Array(W * H);
       for (let r = 0; r < H; r++) {
         for (let c = 0; c < W; c++) {
           const i = r * W + c;
-          const n4 = [c > 0 ? src[i - 1] : 0, c < W - 1 ? src[i + 1] : 0, r > 0 ? src[i - W] : 0, r < H - 1 ? src[i + W] : 0];
-          out[i] = grow ? (src[i] || n4.some(Boolean) ? 1 : 0) : (src[i] && n4.every(Boolean) ? 1 : 0);
+          const lf = c > 0 ? src[i - 1] : 0, rt = c < W - 1 ? src[i + 1] : 0;
+          const up = r > 0 ? src[i - W] : 0, dn = r < H - 1 ? src[i + W] : 0;
+          out[i] = grow ? (src[i] || lf || rt || up || dn ? 1 : 0) : (src[i] && lf && rt && up && dn ? 1 : 0);
         }
       }
       return out;
@@ -692,14 +755,25 @@ class SpatialLightColorCard extends HTMLElement {
     m = step(step(step(step(m, true), true), false), false);
     for (let i = 0; i < W * H; i++) if (base[i]) m[i] = 1;
 
-    // Directed boundary edges, clockwise on screen, keyed by start vertex.
+    // Directed boundary edges, clockwise on screen, keyed by start vertex. A
+    // grid vertex has at most two outgoing boundary edges (going round its
+    // four cells, outside can turn to inside at most twice), so each vertex
+    // keeps two typed slots used as a stack -- popped last-in first-out, as
+    // per-vertex arrays were -- and `order` lists the vertices in the order
+    // they first gained an edge, the order a Map keyed by them iterates in.
+    // So the loops, and the paths, are the ones the Map version traced.
     const VW = W + 1;
-    const next = new Map();
+    const NV = VW * (H + 1);
+    const outA = new Int32Array(NV), outB = new Int32Array(NV);
+    const outN = new Uint8Array(NV);
+    const order = [];
     const add = (x0, y0, x1, y1) => {
       const k = y0 * VW + x0;
-      if (!next.has(k)) next.set(k, []);
-      next.get(k).push(y1 * VW + x1);
+      const n = outN[k];
+      if (n === 0) { outA[k] = y1 * VW + x1; order.push(k); } else outB[k] = y1 * VW + x1;
+      outN[k] = n + 1;
     };
+    const pop = (k) => (--outN[k] === 1 ? outB[k] : outA[k]);
     const inM = (r, c) => r >= 0 && c >= 0 && r < H && c < W && m[r * W + c] === 1;
     for (let r = 0; r < H; r++) {
       for (let c = 0; c < W; c++) {
@@ -711,16 +785,15 @@ class SpatialLightColorCard extends HTMLElement {
       }
     }
     const loops = [];
-    for (const [start, outs] of next) {
-      while (outs.length) {
+    for (const start of order) {
+      while (outN[start]) {
         const loop = [start];
-        let cur = outs.pop();
+        let cur = pop(start);
         let guard = 0;
         while (cur !== start && guard++ < 200000) {
           loop.push(cur);
-          const o = next.get(cur);
-          if (!o || !o.length) break;
-          cur = o.pop();
+          if (!outN[cur]) break;
+          cur = pop(cur);
         }
         if (loop.length >= 4) loops.push(loop.map((v) => [v % VW, (v / VW) | 0]));
       }
@@ -2309,6 +2382,9 @@ class SpatialLightColorCard extends HTMLElement {
       samples: 1,             // 1 = hard shadows; 3/5 = area light, soft penumbra
       source_radius: 6,       // px emitter radius, only meaningful when samples > 1
       max_pixels: 2600000,    // backing-store budget in device pixels
+      // Opt-in: paint the light pools at this fraction of the backing store's
+      // resolution (0.25-1) and stretch them over it; walls stay sharp. 1 = off.
+      render_scale: 1,
       show_walls: 'auto',     // auto (edit mode only) | always | never
       wall_color: '',         // '' = the built-in grey; see _drawFieldWalls
       wall_width: 2,
@@ -2347,6 +2423,10 @@ class SpatialLightColorCard extends HTMLElement {
       samples,
       source_radius: num(obj.source_radius, defaults.source_radius, 0, 200),
       max_pixels: num(obj.max_pixels, defaults.max_pixels, 250000, 8000000),
+      // Absent, null, '' and anything not above 0 mean "not set". `num` alone
+      // reads null and '' as 0 and would clamp them to the 0.25 floor.
+      render_scale: Number(obj.render_scale) > 0
+        ? num(obj.render_scale, defaults.render_scale, 0.25, 1) : defaults.render_scale,
       show_walls: oneOf(obj.show_walls, ['auto', 'always', 'never'], defaults.show_walls),
       wall_color: typeof obj.wall_color === 'string' && obj.wall_color.trim() ? obj.wall_color.trim() : '',
       wall_width: num(obj.wall_width, defaults.wall_width, 0, 24),
@@ -3137,7 +3217,7 @@ class SpatialLightColorCard extends HTMLElement {
     // place. Percent glow sizes make this matter more, not less, since their
     // pixel value is derived from this rect too.
     this._fieldOccluders = null;
-    if (this._visPolyCache) this._visPolyCache.clear();
+    this._dropFieldPolys();
     this._requestLightFieldDraw();
     this._requestWallEditorDraw();
     // Rooms are cut in the plan's own shape, which can arrive only now.
@@ -3215,6 +3295,7 @@ class SpatialLightColorCard extends HTMLElement {
   }
 
   set hass(hass) {
+    if (this._holdHassWhileUnseen(hass)) return;
     const prev = this._hass;
     this._hass = hass;
     if (!prev) {
@@ -3234,36 +3315,49 @@ class SpatialLightColorCard extends HTMLElement {
       // pre-diff the constant traffic of state events kept retrying
       // `_refreshEntityIcons` until they all rendered. The retry timer also
       // does this but with 250ms / 500ms / 750ms backoff that's noticeable
-      // on slow loads. This call is idempotent and cheap (no DOM thrash if
-      // every icon is already correct).
-      this._refreshEntityIcons();
+      // on slow loads. Only UNTIL they have rendered, though: `_iconsSettled`
+      // holds the answer of the last full check, and every path that puts an
+      // icon in the DOM runs one. Re-walking ~60 settled icons on every sensor
+      // tick in the house was most of this branch's cost (~1.1 of ~1.3ms per
+      // irrelevant update at a 6x CPU throttle).
+      if (!this._iconsSettled) this._refreshEntityIcons();
     }
   }
 
   _isRelevantHassChange(prev, next) {
     if (!prev || !next || !prev.states || !next.states) return true;
-    const ents = this._config.entities || [];
-    for (let i = 0; i < ents.length; i++) {
-      if (prev.states[ents[i]] !== next.states[ents[i]]) return true;
-    }
-    const ces = this._config.canvas_elements || [];
-    for (let i = 0; i < ces.length; i++) {
-      const ce = ces[i];
-      if (ce && ce.entity && prev.states[ce.entity] !== next.states[ce.entity]) return true;
-      // Sensors fall back to icon, prefix, suffix from the entity attributes;
-      // the `entity` check above covers them.
-    }
-    // The adaptive-lighting switch drives the adaptive preset's active state
-    // (its manual_control attribute changes as lights get touched).
-    const alId = this._alSwitchId || (this._config.adaptive_lighting && this._config.adaptive_lighting.switch);
-    if (alId && prev.states[alId] !== next.states[alId]) return true;
-    // Door-controlled walls: opening a door changes what the light reaches, so
-    // its sensor has to be watched or nothing would redraw.
-    const doors = this._wallDoorEntities();
-    for (let i = 0; i < doors.length; i++) {
-      if (prev.states[doors[i]] !== next.states[doors[i]]) return true;
+    // HA also replaces the hass object for themes, the user, panels and the
+    // registries; with the same states object no watched state can differ.
+    if (prev.states === next.states) return false;
+    const ids = this._watchedEntityIds();
+    for (let i = 0; i < ids.length; i++) {
+      if (prev.states[ids[i]] !== next.states[ids[i]]) return true;
     }
     return false;
+  }
+
+  /**
+   * Every entity whose state this card shows: its lights, the canvas
+   * elements' entities (sensors fall back to icon, prefix and suffix from the
+   * entity attributes, so the entity covers them), the adaptive-lighting
+   * switch (its manual_control attribute drives the adaptive preset), and the
+   * door sensors that gate walls (opening a door changes what the light
+   * reaches). Built once per set of inputs rather than per hass update: the
+   * card replaces `entities` and `glow_walls` wholesale when it edits them,
+   * so identity is a complete key.
+   */
+  _watchedEntityIds() {
+    const c = this._config;
+    const alId = this._alSwitchId || (c.adaptive_lighting && c.adaptive_lighting.switch);
+    const w = this._watched;
+    if (w && w.config === c && w.entities === c.entities && w.elements === c.canvas_elements
+      && w.walls === c.glow_walls && w.alId === alId) return w.ids;
+    const ids = (c.entities || []).slice();
+    for (const ce of (c.canvas_elements || [])) if (ce && ce.entity) ids.push(ce.entity);
+    if (alId) ids.push(alId);
+    ids.push(...this._wallDoorEntities());
+    this._watched = { config: c, entities: c.entities, elements: c.canvas_elements, walls: c.glow_walls, alId, ids };
+    return ids;
   }
 
   /** ---------- Non-visual state (screen readers) ---------- */
@@ -3374,17 +3468,27 @@ class SpatialLightColorCard extends HTMLElement {
   _repositionLabels() {
     const canvas = this._els?.canvas;
     if (!canvas) return;
+    // Only a selected or hovered marker shows its label, and with none showing
+    // this method returns below (`visibleLabels.length === 0`) having written
+    // nothing. Decide that from classes BEFORE measuring: the canvas rect is
+    // otherwise the forced style + layout flush of every updateLights, paid
+    // after placement's writes (~1.2ms per state update and ~10ms per tap at a
+    // 6x CPU throttle) -- on every config with no label at all, label_mode
+    // 'none' included. Same descendant test as the `el.querySelector` below.
+    if (!canvas.querySelector('.light.selected .light-label, .light:hover .light-label')) return;
     const canvasRect = canvas.getBoundingClientRect();
     if (canvasRect.width === 0 || canvasRect.height === 0) return;
 
     // Gather all light elements and their pixel centers
     const lightEls = canvas.querySelectorAll('.light');
     const lightInfos = [];
+    // Read once: under mobile emulation every innerWidth read is a layout query.
+    const narrow = window.innerWidth <= 768;
     lightEls.forEach(el => {
       const entityId = el.dataset.entity;
       const pos = this._config.positions[entityId] || { x: 50, y: 50 };
       const sizeOverride = this._config.size_overrides[entityId] || this._config.light_size;
-      const size = (window.innerWidth <= 768) ? Math.min(sizeOverride, 50) : sizeOverride;
+      const size = narrow ? Math.min(sizeOverride, 50) : sizeOverride;
       const spos = this._toScreenPct(pos.x, pos.y);
       const cx = spos.x / 100 * canvasRect.width;
       const cy = spos.y / 100 * canvasRect.height;
@@ -3624,7 +3728,12 @@ class SpatialLightColorCard extends HTMLElement {
   _refreshEntityIcons(attempt = 0) {
     if (!this.shadowRoot) return;
     const icons = this.shadowRoot.querySelectorAll('ha-icon[data-icon]');
-    if (!icons.length) return;
+    // `_iconsSettled` is the answer of the last full check: true once every
+    // icon has rendered (or there are none). The hass paths skip this method
+    // while it holds. Both paths that put icons in the DOM -- _renderAll and
+    // _forceIconRerender -- run a full check after, as do iron-iconset-added
+    // and the tab becoming visible, so it always describes the icons there now.
+    if (!icons.length) { this._iconsSettled = true; return; }
 
     const applyIcons = () => {
       icons.forEach(iconEl => {
@@ -3648,6 +3757,7 @@ class SpatialLightColorCard extends HTMLElement {
         if (!iconEl.shadowRoot) return true;
         return !iconEl.shadowRoot.querySelector('ha-svg-icon, svg');
       });
+      this._iconsSettled = !unresolved;
       if (unresolved && attempt < 8) {
         this._scheduleIconRefresh(attempt + 1, 250 * (attempt + 1));
         if (!this._iconRehydrateHandle) {
@@ -3670,6 +3780,7 @@ class SpatialLightColorCard extends HTMLElement {
     if (customElements.get('ha-icon')) {
       ensureDefined();
     } else if (attempt < 8) {
+      this._iconsSettled = false;
       customElements.whenDefined('ha-icon').then(() => this._refreshEntityIcons(attempt + 1));
     }
   }
@@ -4195,14 +4306,28 @@ class SpatialLightColorCard extends HTMLElement {
     // i.e. the total number of Zigbee transmissions the platform will emit
     // (each groupcast is 1, each leftover unicast is 1). Set cover is
     // NP-hard in general, but with K candidates we only enumerate 2^K
-    // subsets and home setups put K in the single digits. Bitmasks over
-    // the selection make per-subset evaluation O(K). Above the cap we
-    // fall back to greedy (H_d-approximation, suboptimal worst case but
-    // robust for our cost function).
+    // subsets, one candidate changing per step (see _optimalCover). Above
+    // the cap we fall back to greedy (H_d-approximation, suboptimal worst
+    // case but robust for our cost function).
     const EXACT_CAP = 20;
-    const pickedCands = candidates.length <= EXACT_CAP
-      ? this._optimalCover(candidates, lightSet)
-      : this._greedyCover(candidates, lightSet);
+    let pickedCands;
+    if (candidates.length <= EXACT_CAP) {
+      // A live drag asks the same question on every tick (~7/s): keep the
+      // last answer. The search is a pure function of the selected lights and
+      // the candidates' members, and members are fixed for one _zigbeeGroups
+      // map (a reload builds a new one) -- so that map plus the candidate ids,
+      // which already reflect availability and capability, is the whole key.
+      const key = [...lightSet].join(',') + '|' + candidates.map(c => c.groupId).join(',');
+      const memo = this._coverMemo;
+      if (memo && memo.groups === this._zigbeeGroups && memo.key === key) {
+        pickedCands = memo.picked.map(i => candidates[i]);
+      } else {
+        pickedCands = this._optimalCover(candidates, lightSet);
+        this._coverMemo = { groups: this._zigbeeGroups, key, picked: pickedCands.map(c => candidates.indexOf(c)) };
+      }
+    } else {
+      pickedCands = this._greedyCover(candidates, lightSet);
+    }
     if (pickedCands.length === 0) return empty;
 
     const coveredLights = new Set();
@@ -4218,71 +4343,48 @@ class SpatialLightColorCard extends HTMLElement {
     return { groups: pickedCands.map(c => c.groupId), uncovered };
   }
 
-  // Optimal cover by exhaustive subset enumeration. Each subset's coverage
-  // is the bitwise OR of its candidates' member-index masks; the cost is
-  // popcount(picked) + (|universe| - popcount(coverage)). For up to 30
-  // selected lights the mask fits in a 32-bit Number; beyond that we use
-  // BigInt so very large selections still work.
+  // Optimal cover by exhaustive subset enumeration; the cost of a subset is
+  // popcount(picked) + (|universe| - |lights it covers|). The 2^K subsets are
+  // walked in Gray-code order, so each step adds or removes exactly ONE
+  // candidate and coverage is a per-light count updated by that candidate's
+  // members alone -- rather than OR-ing up to K member masks per subset, in
+  // BigInt once the selection passes 30 lights. Same subsets, same answer,
+  // ties included: the ascending walk this replaced kept the FIRST cheapest
+  // subset, i.e. the numerically smallest, and so does the comparison below.
+  // Medians at 1x on the shapes select-all reaches: K=20 over ~60 lights
+  // 1557 -> 9.5 ms, K=18 216 -> 2.0 ms, K=20 over 24 lights 56 -> 6.1 ms.
   _optimalCover(candidates, lightSet) {
     const K = candidates.length;
     if (K === 0) return [];
     const universe = [...lightSet];
     const N = universe.length;
     const idxOf = new Map(universe.map((id, i) => [id, i]));
-    const useBig = N > 30;
-
-    const masks = new Array(K);
-    if (useBig) {
-      for (let i = 0; i < K; i++) {
-        let m = 0n;
-        for (const id of candidates[i].members) {
-          const idx = idxOf.get(id);
-          if (idx !== undefined) m |= 1n << BigInt(idx);
-        }
-        masks[i] = m;
+    const members = candidates.map((cand) => {
+      const out = [];
+      for (const id of cand.members) {
+        const idx = idxOf.get(id);
+        if (idx !== undefined) out.push(idx);
       }
-    } else {
-      for (let i = 0; i < K; i++) {
-        let m = 0;
-        for (const id of candidates[i].members) {
-          const idx = idxOf.get(id);
-          if (idx !== undefined) m |= 1 << idx;
-        }
-        masks[i] = m;
-      }
-    }
-
-    const totalSubsets = 1 << K;
+      return out;
+    });
+    const hits = new Uint8Array(N);   // picked candidates covering each light
+    let set = 0, cnt = 0, covered = 0;
     let bestCost = N;          // empty subset: 0 groups, all uncovered
     let bestMask = 0;
-    if (useBig) {
-      for (let s = 1; s < totalSubsets; s++) {
-        let cov = 0n;
-        let cnt = 0;
-        for (let i = 0; i < K; i++) {
-          if (s & (1 << i)) { cov |= masks[i]; cnt++; }
-        }
-        let covered = 0;
-        let x = cov;
-        while (x > 0n) { if (x & 1n) covered++; x >>= 1n; }
-        const cost = cnt + N - covered;
-        if (cost < bestCost) { bestCost = cost; bestMask = s; }
+    const totalSubsets = 1 << K;
+    for (let g = 1; g < totalSubsets; g++) {
+      const bit = 31 - Math.clz32(g & -g);   // the one candidate this step toggles
+      const m = members[bit];
+      set ^= 1 << bit;
+      if (set & (1 << bit)) {
+        cnt++;
+        for (let j = 0; j < m.length; j++) if (hits[m[j]]++ === 0) covered++;
+      } else {
+        cnt--;
+        for (let j = 0; j < m.length; j++) if (--hits[m[j]] === 0) covered--;
       }
-    } else {
-      for (let s = 1; s < totalSubsets; s++) {
-        let cov = 0;
-        let cnt = 0;
-        for (let i = 0; i < K; i++) {
-          if (s & (1 << i)) { cov |= masks[i]; cnt++; }
-        }
-        // 32-bit Hamming weight (SWAR)
-        let v = cov;
-        v = v - ((v >>> 1) & 0x55555555);
-        v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
-        const covered = (((v + (v >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
-        const cost = cnt + N - covered;
-        if (cost < bestCost) { bestCost = cost; bestMask = s; }
-      }
+      const cost = cnt + N - covered;
+      if (cost < bestCost || (cost === bestCost && set < bestMask)) { bestCost = cost; bestMask = set; }
     }
 
     const picked = [];
@@ -4518,6 +4620,8 @@ class SpatialLightColorCard extends HTMLElement {
     this._cfFreeY = null;
     // A clear still waiting on the old element's fade has nothing left to clear.
     if (this._cfClearTimer) { clearTimeout(this._cfClearTimer); this._cfClearTimer = null; }
+    // Nor has a slide still running on the old element anything left to move.
+    if (this._cfSlide) { const slide = this._cfSlide; this._cfSlide = null; slide.cancel(); }
     // The fit lives in an inline style on a element that has just been
     // replaced, so the memo describes a box that no longer exists.
     this._cfFitKey = null;
@@ -4553,6 +4657,7 @@ class SpatialLightColorCard extends HTMLElement {
     }
     this._syncOverlayState();
     this.updateLights();
+    this._noteCanvasRepaint();
     this._applyEditorHighlight();
     // Same shape as _applyEditorHighlight above: a class the rebuilt markup
     // cannot decide for itself, re-applied after every render.
@@ -4561,7 +4666,9 @@ class SpatialLightColorCard extends HTMLElement {
     requestAnimationFrame(() => this._updateSeparatorVisibility());
     // The canvas ResizeObserver registered above fires on initial observation
     // with the post-layout size, so glow walls get a definitive recompute as
-    // soon as the canvas is laid out — no extra rAF needed here.
+    // soon as the canvas is laid out — no extra rAF needed here. (Attached,
+    // the updateLights above has already asked for that box; the note lets
+    // the observer skip painting it twice.)
     // ha-icon often upgrades over several frames as the MDI iconset loads;
     // and the colour bars need the parent controls box to be laid
     // out before it has a non-zero size. Both can be intermittent on cold
@@ -4614,9 +4721,13 @@ class SpatialLightColorCard extends HTMLElement {
       this._canvasObserver = null;
     }
     this._canvasObserverTarget = null;
+    // Whatever a repaint noted was for the observer being replaced.
+    this._canvasRepainted = null;
     if (!canvas) return;
     if (typeof window === 'undefined' || !('ResizeObserver' in window)) return;
     this._canvasObserver = new ResizeObserver(() => {
+      // Read first, while the layout this delivery follows is still clean.
+      const repeat = this._takeCanvasRepaint();
       // Cheap, and it is the only thing that reliably runs once the canvas
       // has a real box: _renderAll can legitimately run detached. Goes
       // through _placeFloatingControls, not _applyFloatingPos: BOTH
@@ -4628,6 +4739,23 @@ class SpatialLightColorCard extends HTMLElement {
       // so they are re-cut BEFORE the panel is placed against them.
       this._syncRooms();
       this._placeFloatingControls();
+      // This observer's first notification, for the very box a full repaint
+      // has already painted (see _noteCanvasRepaint): the glows and the field
+      // are current, and redoing them was a second full field draw on every
+      // load, move and attached re-render. Not a leading edge either --
+      // nothing was recomputed -- so a real resize inside the next 250ms
+      // still paints at once rather than on the 150ms trailing timer.
+      // Except walls in a `wall_color` the canvas resolves against its own
+      // element: a system colour (CanvasText) follows the color-scheme, and a
+      // fresh canvas is first drawn before the style pass this delivery
+      // follows, so that draw stroked them in the default scheme's colour.
+      // One more field draw, now that the style is resolved, strokes them as
+      // the full pass below would.
+      if (repeat) {
+        const lf = this._config && this._config.light_field;
+        if (lf && lf.wall_color && (lf.show_walls === 'always' || this._wallEditMode)) this._requestLightFieldDraw();
+        return;
+      }
       // Leading + trailing debounce. The leading call keeps the initial
       // layout flush instant (this observer is what renders walls on first
       // paint); during a continuous window resize the per-frame size
@@ -4652,6 +4780,91 @@ class SpatialLightColorCard extends HTMLElement {
     });
     this._canvasObserver.observe(canvas);
     this._canvasObserverTarget = canvas;
+  }
+
+  /**
+   * Note the canvas box as a full repaint finds it -- the connect's
+   * `_repaintCanvasLayers`, an attached `_renderAll` -- with the number of the
+   * last field draw. Each repaint is followed by a fresh observer's first
+   * notification, which used to redo the glows and the field for the same
+   * box: two field draws per load, per move and per attached re-render.
+   */
+  _noteCanvasRepaint() {
+    const canvas = this._els && this._els.canvas;
+    const field = this._els && this._els.lightField;
+    if (!canvas || !field || !this.isConnected) { this._canvasRepainted = null; return; }
+    const r = canvas.getBoundingClientRect();
+    this._canvasRepainted = { canvas, field, w: r.width, h: r.height, seq: this._fieldDrawSeq || 0 };
+  }
+
+  /**
+   * Consume the note: true only when the field has been DRAWN since it, for
+   * the very box the note saw, and this notification reports that box too --
+   * all three measured as `_planRect` measures them. `_renderLightField`
+   * numbers every draw of the card's own field and records its box, and the
+   * frame's animation callbacks, the draw among them, run before
+   * ResizeObserver delivery. So a box that changes and changes back within
+   * one frame is the full pass: the draw in between was for the other box.
+   * Anything else -- no note, a replaced element, a draw not yet run or made
+   * for another box -- is the full pass too, as before.
+   *
+   * Legacy glows are noted as well whenever the field canvas exists for the
+   * walls (`show_walls: 'always'`, or wall mode). The `_updateAllGlows` the
+   * skip drops then repeats the one the noted repaint ran at the same box:
+   * the values are identical, but `_updateGlow` runs once after a mount
+   * instead of twice, so the ORDER of the declarations in each
+   * `.light-glow`'s style.cssText differs from before.
+   */
+  _takeCanvasRepaint() {
+    const p = this._canvasRepainted;
+    this._canvasRepainted = null;
+    if (!p || !this._els || p.canvas !== this._els.canvas || p.field !== this._els.lightField) return false;
+    const d = this._fieldDrawn;
+    if (!d || d.seq <= p.seq || d.w !== p.w || d.h !== p.h) return false;
+    const r = p.canvas.getBoundingClientRect();
+    return r.width === p.w && r.height === p.h;
+  }
+
+  /**
+   * The first statement of `set hass`: true when the update is held rather
+   * than applied. HA keeps assigning hass to a card that is off the page --
+   * hui-card hides a card (visibility conditions, screen size) by REMOVING it
+   * and keeps feeding it -- and each relevant assignment ran the whole
+   * per-update pipeline for nobody: 15 updates cost 248.7 ms at 6x on a
+   * detached card.
+   *
+   * Only a DETACHED card holds. A card in a hidden tab is still on the page
+   * and applies every update exactly as it always did -- markers, glows, and
+   * a field draw request whose timeout backstop runs it without a frame -- so
+   * whatever reads the page while it is hidden finds current state.
+   *
+   * While the card is detached, `_hass` still becomes the newest object, so
+   * whatever does run (a service call, a render from setConfig) sees current
+   * state, and `_hassShown` keeps the one the DOM was last brought up to.
+   * Whichever comes first -- `_releaseHeldHass` (connectedCallback) or HA's
+   * next assignment once the card is back -- diffs from `_hassShown`, so
+   * everything held lands as ONE update: teardown must be reversible
+   * (CLAUDE.md §8f). The first hass is never held: HA assigns it before
+   * appending the card, and that detached render is how the card gets its
+   * DOM.
+   */
+  _holdHassWhileUnseen(hass) {
+    if (this._hass && !this.isConnected) {
+      if (!this._hassShown) this._hassShown = this._hass;
+      this._hass = hass;
+      return true;
+    }
+    if (this._hassShown) {
+      this._hass = this._hassShown;
+      this._hassShown = null;
+    }
+    return false;
+  }
+
+  /** Apply what `_holdHassWhileUnseen` held, as one `set hass` -- which holds
+   *  it again if the card is still off the page. */
+  _releaseHeldHass() {
+    if (this._hassShown) this.hass = this._hass;
   }
 
   /**
@@ -4696,6 +4909,9 @@ class SpatialLightColorCard extends HTMLElement {
   _repaintCanvasLayers() {
     if (!this._config || !this._hass) return;
     if (!this._els || !this._els.canvas) return;
+    // First, so the box is read on the layout the attach needs anyway rather
+    // than on a fresh one after the panel below has moved.
+    this._noteCanvasRepaint();
     // The canvas can be a different size under its new parent: a hand-placed
     // box is stored as fractions of it, and an automatic one was measured
     // against it.
@@ -4895,14 +5111,28 @@ class SpatialLightColorCard extends HTMLElement {
          outside the light. Color changes are instant now; background-color
          still fades for the body color in standard mode. */
       .light::before { content:''; position:absolute; inset:0; border-radius:inherit; background:inherit; box-shadow: var(--shadow-sm); transition: border-width 200ms ease, background-color 200ms ease, inset 200ms ease; }
+      /* In the two icon modes that ring IS the selection, and its transition
+         ran on the main thread for 200ms at every selection change:
+         border-width is a layout property and the tint a repaint, frame after
+         frame, re-rastering the icons around the marker. Measured on a
+         ~60-light minimal-ui plan at 1x, one deselect: 16-17 main frames, 28-30
+         paints and 13-14 tile rasters with it, 7-8 / 4 / 3 without. An
+         opacity fade-in on the selected ring was tried instead and still
+         ticked on the main thread (15 frames and 10 layouts per reselect), so
+         the ring now arrives and leaves in one frame; at rest it is
+         unchanged. Standard mode keeps its background-color fade, which there
+         is the light's own colour changing, not the selection. */
+      .light.icon-only::before, .light.minimal-ui::before { transition: none; }
       /* The dim/desaturate tokens land HERE, on the marker body, the glow, the
          halo and the icon -- deliberately not on .light-label or
          .light-status-badge, which must stay legible whatever the lamp is
          doing.
-         Opacity is safe to set on the icon; 'filter' is NOT, because
-         '.light > .light-icon' (two classes) would outrank the icon's own
-         '.light-icon-mdi' outline chain (one class) and wipe it. The icons
-         therefore dim by opacity and keep their filters. */
+         Opacity is safe to set on the icon; 'filter' is NOT. At two classes
+         '.light > .light-icon' would wipe the base one-class drop-shadow
+         ('.light-icon-mdi', '.light-icon-emoji'), and the icon modes'
+         three-class '.light-icon-mdi' rules (filter: none, the outline a
+         stroke) would outrank it, so their glyphs would never desaturate.
+         The icons therefore dim by opacity and keep their filter and stroke. */
       .light::before,
       .light::after,
       .light > .light-glow,
@@ -4954,15 +5184,24 @@ class SpatialLightColorCard extends HTMLElement {
         color: var(--light-color, rgba(255,255,255,0.7));
         /* The glyph is tinted with the LIGHT'S OWN colour, so on top of that
            light's projected pool it is the same hue as its surroundings and
-           disappears -- a red bulb in the middle of a red wash. The stacked
-           zero-offset shadows act as a tight dark outline (SVG icons cannot
-           take text-stroke), which keeps the colour cue while making the
-           silhouette read against any background. Literal colours, not
-           var()-resolved: iOS clips and caches var-resolved drop-shadows. */
-        filter:
-          drop-shadow(0 0 1px rgba(0,0,0,0.95))
-          drop-shadow(0 0 1px rgba(0,0,0,0.95))
-          drop-shadow(0 1px 3px rgba(0,0,0,0.8));
+           disappears -- a red bulb in the middle of a red wash. A tight dark
+           outline keeps the colour cue while making the silhouette read
+           against any background.
+           It is an SVG STROKE: stroke and paint-order are inherited, so they
+           reach the glyph's path through ha-icon's shadow root, and
+           'paint-order: stroke fill' keeps the fill on top, leaving the outer
+           half of the stroke as the outline (~1.6px at the default 32px icon).
+           The width is a percentage, which SVG resolves against the glyph's
+           own viewBox -- 2.4 units in a 24-unit MDI box -- so an icon drawn in
+           a 512-unit box gets the same outline instead of a 2.4-unit hairline.
+           It used to be three stacked drop-shadows, and each drop-shadow is an
+           offscreen layer plus a blur in raster -- per icon, on every repaint
+           of the tiles it sits in. That was the largest GPU-process cost of a
+           selection: on a ~60-light plan at 1x, GPU tile raster per tap went
+           from ~90-165ms to ~20ms, and during a lasso to ~40%. The soft 3px
+           drop under the glyph went with them. */
+        filter: none;
+        stroke: rgba(0,0,0,0.9); stroke-width: 10%; stroke-linejoin: round; paint-order: stroke fill;
       }
       /* A legible neutral is the right DEFAULT for an off glyph -- the
          resolved off colour is often a near-black domain default, and tinting
@@ -5005,19 +5244,21 @@ class SpatialLightColorCard extends HTMLElement {
       }
       .light.minimal-ui .light-icon-mdi {
         color: var(--light-color, rgba(255,255,255,0.85));
-        filter: drop-shadow(0 1px 4px rgba(0,0,0,0.9)) drop-shadow(0 0 2px rgba(0,0,0,0.5));
+        /* icon-only's stroke outline (see .light.icon-only .light-icon-mdi),
+           lighter for a glyph that is not lit; .on below darkens it. The two
+           drop-shadows this replaces were two offscreen blurs per icon in
+           every raster. */
+        filter: none;
+        stroke: rgba(0,0,0,0.55); stroke-width: 10%; stroke-linejoin: round; paint-order: stroke fill;
       }
       .light.minimal-ui.on .light-icon-mdi {
         /* Colored glow comes from .light-halo, not the drop-shadow filter.
            iOS clipped the var-resolved drop-shadow to the icon's bounding
            rectangle and cached it, leaving a visible rectangle of stale
            color around the icon after color changes.
-           The tight pair is an outline so the light-coloured glyph still reads
-           against its own projected pool. */
-        filter:
-          drop-shadow(0 0 1px rgba(0,0,0,0.95))
-          drop-shadow(0 0 1px rgba(0,0,0,0.95))
-          drop-shadow(0 1px 3px rgba(0,0,0,0.8));
+           The outline -- a stroke, as in icon-only -- is what lets the
+           light-coloured glyph read against its own projected pool. */
+        stroke: rgba(0,0,0,0.9);
       }
       .light.minimal-ui.off .light-icon-mdi {
         color: rgba(255,255,255,0.55);
@@ -5271,6 +5512,14 @@ class SpatialLightColorCard extends HTMLElement {
       .selection-lasso {
         position: absolute; inset: 0; pointer-events: none; overflow: visible;
         z-index: 3;
+        /* Its own compositor layer, for as long as a lasso exists. Every
+           pointermove rewrites its 'd' and the core marches every frame;
+           squashed into the markers' layer, each of those frames re-rastered
+           the icons under the band. A finger resting on a live lasso for 2.4s
+           (~60-light plan, 1x): GPU tile raster ~580ms -> ~250ms. z-index 3
+           already made it a stacking context, so the paint order does not
+           change. */
+        will-change: opacity;
       }
       .selection-lasso path { fill: none; stroke: none; }
       /* FILL-RULE NONZERO, matching what pointInPolygon computes. Even-odd
@@ -5299,10 +5548,17 @@ class SpatialLightColorCard extends HTMLElement {
         stroke-width: 1.7; stroke-linejoin: round; stroke-linecap: round;
         /* Dashed so the closing edge -- the part nobody drew -- reads as
            implied rather than as a line they left behind. Marching, because a
-           lasso that crawls says "still drawing" without a word of UI. */
+           lasso that crawls says "still drawing" without a word of UI.
+           It crawls in eight steps of 2 units, ~15 a second, not a glide at
+           the display's rate: the march is a main-thread animation, every
+           frame it changes repaints the band and goes through the display
+           compositor, and a frame where a step changes nothing paints nothing.
+           A finger resting on a live lasso for 2.4s (~60-light plan, 1x):
+           ~280 -> ~125 paints and ~265 -> ~115 GPU render passes, with or
+           without the band on its own layer. */
         stroke-dasharray: 9 7;
         filter: drop-shadow(0 0 4px rgba(255,190,60,0.95));
-        animation: slc-lasso-march 520ms linear infinite;
+        animation: slc-lasso-march 520ms steps(8) infinite;
       }
       @keyframes slc-lasso-march { to { stroke-dashoffset: -16; } }
       /* The card zeroes --transition-fast under prefers-reduced-motion; an
@@ -5533,20 +5789,51 @@ class SpatialLightColorCard extends HTMLElement {
       /* Only the AUTOMATIC placement animates. It moves on its own, so the
          slide is what ties it to the selection that caused it; a dragged box
          is already following a finger and must not lag behind it. The global
-         prefers-reduced-motion rule zeroes --transition-fast, so this
-         inherits that opt-out rather than needing its own. */
+         prefers-reduced-motion rule zeroes --transition-fast (and pins every
+         animation-duration to 0.01ms, as it does every transition-duration),
+         and the slide takes its timing from the computed style the rule below
+         gives it, so it inherits that opt-out rather than needing its own.
+         The slide is a TRANSFORM. _placeFloatingControls moves left/top in
+         one step and plays the distance back as a translate that animates to
+         the rule's own 'transform: none' (FLIP). Chrome cannot run a
+         left/top transition on the compositor, so it re-ran style, layout and
+         paint on the main thread in every frame of the slide, right after the
+         tap that caused it. Measured at 1x, a reselect whose panel slides:
+         5-9 layouts and 10-20 paints with left/top, 2 and 5 with the
+         transform.
+         It is an ANIMATION, not a transition, because an animation needs no
+         style flush to start. A transition starts only from a value an earlier
+         style pass has already seen, so the translate had to be committed by
+         a forced style + layout inside the placing task, once per placement.
+         And it is a SCRIPT animation (el.animate), not a CSS one, because a
+         CSS animation starts again from its first frame whenever its rule
+         starts to apply again. Detaching the card -- a view switch, a
+         conditional card, a masonry move -- or display:none on it or on any
+         ancestor cancels a CSS animation without an animationend, and when
+         the card came back the panel slid the whole distance (460px) a second
+         time, from where it had been. Nothing but script restarts a script
+         animation. It runs exactly where the transition ran: only on an
+         auto-placed box. Every path that drops 'auto-placed', adds .selecting
+         or .dragging, or detaches the card cancels it, as their rules
+         cancelled the transition. Nothing transitions transform any more, so
+         the jump to the new left/top -- and the anchor's centring translate
+         going -- is never animated, as it was not under the old one-flush
+         class. */
       .controls-floating.auto-placed {
-        transition: opacity var(--transition-base),
-                    left var(--transition-fast), top var(--transition-fast);
+        transition: opacity var(--transition-base);
       }
-      /* Held for one style flush by _placeFloatingControls when the panel is
-         fully faded out: it fades IN where it is going instead of sliding in
-         from where it was parked. AFTER .auto-placed, same specificity. */
-      .controls-floating.cf-snap { transition: opacity var(--transition-base); }
+      /* The slide's timing, which CSS computes and never runs: 'none' names no
+         keyframes. _placeFloatingControls copies these computed longhands into
+         el.animate(), so the slide is timed by the same cascade as a CSS
+         animation on the panel -- --transition-fast, anything overriding it,
+         and the reduced-motion rule's 0.01ms !important -- none of which
+         reaches a script animation's own timing. On the base class, because a
+         box at its CSS anchor is timed before 'auto-placed' goes on. */
+      .controls-floating { animation: none var(--transition-fast); }
       /* Out of the way while a selection is being drawn. AFTER .visible, because
          both are two classes and at equal specificity source order is what
          decides -- the same trap the selection_color override fell into. And
-         AFTER .auto-placed / .cf-snap for the same reason: placed above them,
+         AFTER .auto-placed for the same reason: placed above it,
          .auto-placed's transition won whenever the panel was tracking a
          selection, so it faded for 200ms instead of going at once.
 
@@ -5556,6 +5843,28 @@ class SpatialLightColorCard extends HTMLElement {
       .controls-floating.selecting {
         opacity: 0; pointer-events: none; transition: none;
       }
+      /* No backdrop blur while nobody can see the panel. The display
+         compositor runs it as a render pass of its own -- a read-back and a
+         blur of the panel's box -- in every frame the panel is part of, at
+         opacity 0 too, which is where a wall tablet spends its day: nothing
+         selected, panel hidden. It has to outlast the fade, though, or the
+         panel fades out unblurred. .auto-placed holds it through a deselect:
+         the panel keeps that class until its opacity fade has finished
+         (_cfClearTimer). A panel at its CSS anchor has no such marker and
+         matches this rule the moment .visible goes, so its transition holds
+         the blur instead: 0s long and 0.25s late, past the 200ms fade -- a
+         delayed transition keeps the old value until it starts. Its list
+         repeats the base rule's, which is all a panel matching it would
+         otherwise run. A hand-placed panel keeps its blur while hidden.
+         .selecting drops to opacity 0 at once (transition: none, above), so
+         its blur can go at once; it and .dragging stay out of the first
+         selector, whose transition would outrank their 'transition: none'
+         and fade a panel they mean to snap. */
+      .controls-floating:not(.visible):not(.auto-placed):not(.dragged):not(.selecting):not(.dragging) {
+        backdrop-filter: none;
+        transition: opacity var(--transition-base), backdrop-filter 0s 0.25s;
+      }
+      .controls-floating.selecting { backdrop-filter: none; }
       .cf-grip {
         flex: 0 0 auto; align-self: center;
         width: 44px; height: 5px; border-radius: 3px; margin: -4px 0 2px;
@@ -7802,12 +8111,23 @@ class SpatialLightColorCard extends HTMLElement {
       this._boundVisibilityChange = () => {
         if (document.hidden) {
           this._cancelActiveInteractions();
+          // The field's scratch canvas goes while nobody can see the card. No
+          // partial repaint runs while the page is hidden (_renderLightField)
+          // and the first draw after it shows again is full, so nothing
+          // re-creates it before a partial repaint on a visible page
+          // (_fieldScratchCanvas).
+          this._releaseFieldScratch();
         } else {
           // Tab just became visible. While hidden, browsers throttle rAF and
           // the ha-icon iconset may have been buffering. Force a full refresh
           // of the canvas-y bits and icons so nothing is left stale.
           this._refreshEntityIcons();
           this._updateAllGlows();
+          // In full, as this draw always was: the field otherwise repaints only
+          // what changed since its last draw, trusting the canvas to still hold
+          // that draw, and a hidden period is where a platform may drop it or
+          // move it to another raster backend.
+          this._fieldGen = (this._fieldGen || 0) + 1;
           this._requestLightFieldDraw();
         }
       };
@@ -7865,6 +8185,9 @@ class SpatialLightColorCard extends HTMLElement {
     //    un-zeroes a backing store except a draw, so a reconnect needs a draw
     //    and not merely a watcher. See _repaintCanvasLayers for why the fresh
     //    observer above is not a substitute -- and why it is not redundant.
+    //    The updates `set hass` held while the card was off the page go in
+    //    first (_holdHassWhileUnseen), so this repaint paints them.
+    this._releaseHeldHass();
     this._repaintCanvasLayers();
 
     // 4. The grid class, which the detached render could not decide.
@@ -7902,6 +8225,8 @@ class SpatialLightColorCard extends HTMLElement {
     if (this._roomHoverTimer) { clearTimeout(this._roomHoverTimer); this._roomHoverTimer = null; }
     this._roomHover = null;
     this._roomHoverPending = null;
+    // The post-paint room build; the reconnect's repaint asks for it again.
+    this._cancelRoomWarmup();
     if (this._boundIconsetAdded && typeof window !== 'undefined') {
       window.removeEventListener('iron-iconset-added', this._boundIconsetAdded);
       this._boundIconsetAdded = null;
@@ -7991,8 +8316,14 @@ class SpatialLightColorCard extends HTMLElement {
       this._els.lightField.width = 0;
       this._els.lightField.height = 0;
     }
+    this._releaseFieldBuffers();
     this._fieldOccluders = null;
-    if (this._visPolyCache) this._visPolyCache.clear();
+    // Every polygon this card solved, and the last draw's fills that point at
+    // them: a card off the page keeps none of it. The reconnect's first draw
+    // repaints in full anyway (_sizeFieldCanvas bumps _fieldGen on the way
+    // up from 0x0).
+    this._dropFieldPolys();
+    this._fieldPrev = null;
     this._pendingTap = null;
     this._longPressTriggered = false;
     this._holdArm = null;
@@ -8012,6 +8343,14 @@ class SpatialLightColorCard extends HTMLElement {
     if (this._announceTimer) {
       clearTimeout(this._announceTimer);
       this._announceTimer = null;
+    }
+    // The floating panel's slide (_placeFloatingControls). Leaving the
+    // document ended the CSS transition it used to be, so the card came back
+    // with the panel where it was going; cancelled here, it does the same.
+    if (this._cfSlide) {
+      const slide = this._cfSlide;
+      this._cfSlide = null;
+      slide.cancel();
     }
     this.classList.remove('overlay-active');
 
@@ -9161,8 +9500,8 @@ class SpatialLightColorCard extends HTMLElement {
         this._pendingSelectionHit = { kind: 'box', left, top, width, height };
       }
       // Band visuals track every move; the hit-testing + selection commit is
-      // coalesced to one run per frame (it walks all lights with
-      // getBoundingClientRect and can trigger the full update pipeline).
+      // coalesced to one run per frame (it walks all lights and can trigger
+      // the full update pipeline).
       if (!this._selectionRaf) {
         this._selectionRaf = requestAnimationFrame(() => {
           this._selectionRaf = null;
@@ -9627,7 +9966,17 @@ class SpatialLightColorCard extends HTMLElement {
    */
   _syncSelectingClass() {
     const el = this._els && this._els.controlsFloating;
-    if (el) el.classList.toggle('selecting', !!this._selectionBox);
+    if (!el) return;
+    el.classList.toggle('selecting', !!this._selectionBox);
+    // .selecting cancels a running slide, as its 'transition: none' did. The
+    // slide is a script animation, which no rule reaches, so it is cancelled
+    // here; a cancelled one never runs again, so the band ending cannot slide
+    // the panel a second time.
+    if (this._selectionBox && this._cfSlide) {
+      const slide = this._cfSlide;
+      this._cfSlide = null;
+      slide.cancel();
+    }
   }
 
   /**
@@ -9686,6 +10035,17 @@ class SpatialLightColorCard extends HTMLElement {
    * the walls, dividers or plan shape change, the membership when a light
    * moves, joins or leaves. `refresh` re-checks the membership key; hit tests
    * between ticks reuse whatever `updateLights` last settled.
+   *
+   * The card keeps ONE geometry, and knows it by CONTENT. setConfig
+   * re-normalises the wall arrays, so a check on their identity alone cut the
+   * same rooms again on every setConfig, changed plan or not; the content key
+   * lets a same-content setConfig keep the geometry it has. It is the card's
+   * own and nothing else references it: a geometry keeps two grids at 5
+   * bytes a cell (~0.7 MB for a plan four times wider than tall, ~2.9 MB for
+   * a square one), so no cache may hold one for a card that has gone -- a
+   * re-created card cuts its rooms again. Never changed once cut, apart from
+   * the lazy memos hung on it (`_labelBoxes`, `_members`, `_outlines`), each
+   * a pure function of the geometry and its key, which live and die with it.
    */
   _roomModel(refresh = false) {
     if (!this._config || !this._config.room_tap) return null;
@@ -9700,13 +10060,36 @@ class SpatialLightColorCard extends HTMLElement {
     const dividers = this._config.room_dividers || [];
     const auto = this._config.room_auto_doorways !== false;
     if (!c.geom || c.walls !== walls || c.dividers !== dividers || c.aspect !== aspect || c.auto !== auto) {
-      c.geom = SpatialLightColorCard.roomGeometry(walls, dividers, aspect, { autoDoorways: auto });
+      // New arrays (every setConfig re-normalises them) or a new shape:
+      // compare the CONTENT with the geometry this card holds before cutting
+      // anything. The key is exactly what roomGeometry reads -- the grid, the
+      // aspect, the doorway flag and every wall's and divider's x1,y1,x2,y2 as
+      // the number it divides. A different key replaces the one geometry the
+      // card keeps.
+      const S = SpatialLightColorCard;
+      const seg = (list) => list.map((w) => (w ? `${+w.x1},${+w.y1},${+w.x2},${+w.y2}` : '-')).join(';');
+      const gkey = `${S.ROOM_GRID}|${aspect}|${auto}|${seg(walls)}|${seg(dividers)}`;
+      if (!c.geom || c.gkey !== gkey) {
+        c.geom = S.roomGeometry(walls, dividers, aspect, { autoDoorways: auto });
+        c.gkey = gkey;
+      }
       c.walls = walls; c.dividers = dividers; c.aspect = aspect; c.auto = auto;
+      // Membership is looked up again on EVERY rebuild, even onto the same
+      // geometry: the key below rounds positions to 0.01, and a setConfig that
+      // moves a light by less than that across a wall must still put it in its
+      // new room. The lookup goes through the geometry's memo, keyed on the
+      // exact positions, so an unchanged plan costs a Map hit.
       c.memberKey = null;
     }
     const { lights, key: mkey } = this._roomLights();
     if (c.memberKey !== mkey || !c.model) {
-      const members = SpatialLightColorCard.roomMembership(c.geom, lights);
+      // Memoised on the geometry under everything roomMembership reads -- the
+      // ids in order, their EXACT positions (the key above rounds them) and
+      // the selectable flag -- so a same-content setConfig, which cuts
+      // nothing, re-assigns nothing either.
+      const S = SpatialLightColorCard;
+      const memo = c.geom._members || (c.geom._members = new Map());
+      const members = S._roomMemo(memo, JSON.stringify(lights), 4, () => S.roomMembership(c.geom, lights));
       c.memberKey = mkey;
       c.model = {
         geom: c.geom,
@@ -9739,12 +10122,30 @@ class SpatialLightColorCard extends HTMLElement {
     return { lights, key: parts.join('|') };
   }
 
-  /** Room outlines in plan percent, traced once per model. */
+  /**
+   * Room outlines in plan percent, traced once per model -- and once per label
+   * set per geometry, shared by every model cut on it (roomOutline reads
+   * nothing else). Fills in only what is missing, so the post-paint
+   * warm-up (`_scheduleRoomWarmup`) can trace a few rooms at a time while
+   * every other caller still gets the whole map.
+   */
   _roomOutlines(model) {
-    if (!model.outlines) {
-      model.outlines = new Map(model.rooms.map((r) => [r.id, SpatialLightColorCard.roomOutline(model.geom, r.labels)]));
+    if (!model.outlines) model.outlines = new Map();
+    if (model.outlines.size < model.rooms.length) {
+      for (const r of model.rooms) if (!model.outlines.has(r.id)) this._traceRoomOutline(model, r);
     }
     return model.outlines;
+  }
+
+  /** One room's outline into `model.outlines`, through the geometry's memo
+   *  (keyed by the SET of labels, the only thing roomOutline reads besides
+   *  the geometry). */
+  _traceRoomOutline(model, room) {
+    const S = SpatialLightColorCard;
+    const memo = model.geom._outlines || (model.geom._outlines = new Map());
+    const key = room.labels.slice().sort((a, b) => a - b).join(',');
+    if (!model.outlines) model.outlines = new Map();
+    model.outlines.set(room.id, S._roomMemo(memo, key, 64, () => S.roomOutline(model.geom, room.labels)));
   }
 
   /** The room under a client point, or null. Plan space, so a turned plan
@@ -10181,9 +10582,98 @@ class SpatialLightColorCard extends HTMLElement {
   /** Rebuild if needed, then sync every room visual. Called from updateLights. */
   _syncRooms() {
     if (!this._config || !this._config.room_tap || !this._els || !this._els.roomLayer) return;
+    // Nothing drawn on this layer yet and nothing that would show a room: the
+    // paths stay invisible until a selection, press, hover or flash, so they
+    // are cut and traced after the first paint instead of inside it -- the
+    // largest piece of the first render (253-329 ms of the ~1.1 s load frame
+    // at 6x on an 11-room plan). Whatever SHOWS a room still builds
+    // synchronously, as before: a selection takes the full path below, a
+    // press settles the model and its paths before its hit test, and a hit
+    // test builds the model.
+    if (this._els.roomLayer._roomModel == null && !this._roomVisualWanted()) {
+      this._scheduleRoomWarmup();
+      return;
+    }
     const model = this._roomModel(true);
     this._ensureRoomPaths(model);
     this._syncRoomVisuals();
+  }
+
+  /** Anything on screen that a room path would have to show. */
+  _roomVisualWanted() {
+    return this._selectedLights.size > 0 || !!this._roomPress || !!this._roomHover || !!this._roomFlash;
+  }
+
+  /**
+   * Cut the rooms and trace their outlines after the first paint, in slices
+   * that each end their task: one frame first, so the work starts once the
+   * card has painted, then back-to-back timeouts -- the model in one slice,
+   * then ~8 ms of outlines per slice, then the paths. Not idle callbacks:
+   * under load they starved (at 6x, only 9 of 11 outlines were traced 1.5 s
+   * after the card was ready), leaving a tap soon after load to pay for the
+   * rest.
+   *
+   * Every slice re-reads `_roomModel(true)`, so a change in between simply
+   * rebuilds. A null model (no measurable plan shape yet) ends it; the canvas
+   * observer and `_onCanvasGeometryChanged` ask again through `_syncRooms`. A
+   * detached card stops (its connect repaints and asks again), and a hidden
+   * page runs no frame, so neither builds rooms nobody can see. The moment a
+   * room is wanted on screen -- a mouse hover that landed meanwhile, which
+   * reaches `_syncRoomVisuals` without `_syncRooms` -- the next slice does the
+   * rest at once, through `_syncRooms`' full path.
+   */
+  _scheduleRoomWarmup() {
+    if (this._roomWarmup) return;
+    const w = this._roomWarmup = { frame: null, timer: null, model: null };
+    const step = () => {
+      w.timer = null;
+      if (this._roomWarmup !== w) return;
+      const layer = this._els && this._els.roomLayer;
+      if (!this.isConnected || !layer || layer._roomModel != null || !this._config || !this._config.room_tap) {
+        this._roomWarmup = null;
+        return;
+      }
+      if (this._roomVisualWanted()) {
+        this._roomWarmup = null;
+        this._syncRooms();
+        return;
+      }
+      const t0 = performance.now();
+      const model = this._roomModel(true);
+      if (!model) { this._roomWarmup = null; return; }
+      // A slice that cut a new model ends there once over budget; any other
+      // traces at least one outline, so the warm-up always moves on.
+      const fresh = model !== w.model;
+      w.model = model;
+      if (!model.outlines) model.outlines = new Map();
+      let traced = 0;
+      for (const r of model.rooms) {
+        if (model.outlines.has(r.id)) continue;
+        if (performance.now() - t0 > 8 && (traced || fresh)) break;
+        this._traceRoomOutline(model, r);
+        traced++;
+      }
+      if (model.outlines.size < model.rooms.length) {
+        w.timer = setTimeout(step, 0);
+        return;
+      }
+      this._roomWarmup = null;
+      this._ensureRoomPaths(model);
+      this._syncRoomVisuals();
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      w.frame = requestAnimationFrame(() => { w.frame = null; w.timer = setTimeout(step, 0); });
+    } else {
+      w.timer = setTimeout(step, 0);
+    }
+  }
+
+  _cancelRoomWarmup() {
+    const w = this._roomWarmup;
+    if (!w) return;
+    this._roomWarmup = null;
+    if (w.frame != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(w.frame);
+    if (w.timer != null) clearTimeout(w.timer);
   }
 
   /**
@@ -10208,7 +10698,18 @@ class SpatialLightColorCard extends HTMLElement {
     const hoverId = !rp ? this._roomHover : null;
     const fl = this._roomFlash;
     const FLASH = ['flash-a', 'flash-b', 'reflash-a', 'reflash-b', 'pulse-a', 'pulse-b'];
-    layer.querySelectorAll('g.room').forEach((g) => {
+    // updateLights calls this on every pass, and on almost every one nothing
+    // below has changed: ~13 class toggles on each room and two on each halo
+    // are then pure cost (~1.2ms per update at a 6x CPU throttle). The key is
+    // EVERY input those two sweeps read, so equal keys mean equal classes --
+    // flash parity included, so an animation still replays. The paths are
+    // rebuilt with a fresh `defs` first child, which is what retires the key.
+    const visKey = [...covered].join(',') + '|' + cov.many + '|' + armedId + '|' + pressId + '|' + pressClear
+      + '|' + hoverId + '|' + !!this._roomHoverInstant + '|' + (fl ? fl.id + ':' + fl.kind + ':' + fl.parity : '');
+    const visSame = layer._roomVisKey === visKey && layer._roomVisFirst === layer.firstChild;
+    layer._roomVisKey = visKey;
+    layer._roomVisFirst = layer.firstChild;
+    if (!visSame) layer.querySelectorAll('g.room').forEach((g) => {
       const id = Number(g.getAttribute('data-room'));
       const isCov = covered.has(id) && id !== armedId;
       g.classList.toggle('covered', isCov);
@@ -10222,7 +10723,7 @@ class SpatialLightColorCard extends HTMLElement {
       FLASH.forEach((c) => g.classList.toggle(c, c === want));
     });
     const halo = this._els.roomHalo;
-    if (halo) {
+    if (halo && !visSame) {
       halo.querySelectorAll('.room-halo').forEach((p) => {
         const id = Number(p.getAttribute('data-room'));
         const isCov = covered.has(id) && id !== armedId;
@@ -10233,9 +10734,15 @@ class SpatialLightColorCard extends HTMLElement {
     // The lights a lift would add get a dashed ring, and are lifted out of the
     // has-selection dim so you can see exactly what you are about to add.
     const pending = new Set(armedId ? armed.selectable.filter((id) => !sel.has(id)) : []);
-    this.shadowRoot.querySelectorAll('.light').forEach((el) => {
-      el.classList.toggle('room-pending', pending.has(el.dataset.entity));
-    });
+    // Swept only while a ring is wanted or the last sweep left one. Nothing
+    // else sets the class, and markers and this layer are rendered together,
+    // so "none wanted, none left" is every pass outside a room hold.
+    if (pending.size || layer._roomPendingAny) {
+      this.shadowRoot.querySelectorAll('.light').forEach((el) => {
+        el.classList.toggle('room-pending', pending.has(el.dataset.entity));
+      });
+      layer._roomPendingAny = pending.size > 0;
+    }
     canvas.classList.toggle('room-armed', !!armedId);
     canvas.classList.toggle('room-hover', !!hoverId && !armedId);
     const cap = this._els.cfRoom;
@@ -10396,6 +10903,10 @@ class SpatialLightColorCard extends HTMLElement {
   }
 
   _createSelectionShape(x, y) {
+    // Where every marker is drawn, measured ONCE per band and kept on it for
+    // the hit test of every frame (see _selectLightsWhere). Read here, before
+    // the band below is written, so it does not force a layout of its own.
+    const centres = this._markerCentres();
     if (this._effectiveSelectionMode() === 'lasso') {
       const NS = 'http://www.w3.org/2000/svg';
       const svg = document.createElementNS(NS, 'svg');
@@ -10409,6 +10920,7 @@ class SpatialLightColorCard extends HTMLElement {
         path.setAttribute('class', cls);
         svg.appendChild(path);
       }
+      svg._hitCentres = centres;
       this._lassoPoints = [[x, y]];
       this._lassoTip = null;
       this._els.canvas.appendChild(svg);
@@ -10416,6 +10928,7 @@ class SpatialLightColorCard extends HTMLElement {
     }
     const div = document.createElement('div');
     div.className = 'selection-box';
+    div._hitCentres = centres;
     Object.assign(div.style, { left: `${x}px`, top: `${y}px`, width: '0px', height: '0px' });
     this._els.canvas.appendChild(div);
     return div;
@@ -10450,6 +10963,11 @@ class SpatialLightColorCard extends HTMLElement {
     }
     const live = this._lassoTip ? pts.concat([this._lassoTip]) : pts;
     if (this._selectionBox) {
+      // The canvas box these points are relative to, read BEFORE the writes
+      // below while layout is still clean (the pointermove just measured it).
+      // Kept on the band itself, so it dies with it: the frame's hit test
+      // reads it instead of forcing a style + layout flush of the new `d`.
+      this._selectionBox._hitRect = this._els.canvas.getBoundingClientRect();
       const d = `M${live.map(pt => `${Math.round(pt[0])} ${Math.round(pt[1])}`).join('L')}Z`;
       // All three layers carry the SAME `d`, so the halo cannot drift off the
       // core and the fill cannot disagree with either.
@@ -10468,29 +10986,58 @@ class SpatialLightColorCard extends HTMLElement {
   }
 
   /**
+   * The ON-SCREEN centre of every marker relative to the canvas, measured
+   * from the box each one is DRAWN in -- so a marker that CSS moves off its
+   * configured point (a per-entity `style_overrides`, the card's `custom_css`)
+   * is hit where it is seen. Returned with the canvas box it was measured in.
+   */
+  _markerCentres() {
+    const rect = this._els.canvas.getBoundingClientRect();
+    const list = [];
+    this.shadowRoot.querySelectorAll('.light').forEach(light => {
+      const r = light.getBoundingClientRect();
+      list.push({ id: light.dataset.entity, x: r.left - rect.left + r.width / 2, y: r.top - rect.top + r.height / 2 });
+    });
+    return { w: rect.width, h: rect.height, list };
+  }
+
+  /**
    * Walk the lights and select every one whose ON-SCREEN centre satisfies
    * `hits`. Screen space, not plan percentages, which is what makes both
    * callers correct under `plan_rotation` for free: the markers are already
    * where the turn put them, so no coordinate has to be un-rotated here.
+   *
+   * The centres are the band's (`_hitCentres`), measured once when it
+   * appeared rather than with a getBoundingClientRect per marker per frame --
+   * ~60 reads a frame on a ~60-light plan, behind a canvas read that paid for
+   * the layout the band's own write had just dirtied. Nothing a band does
+   * moves a marker; one that moves anyway while it is up (a keyboard nudge
+   * mid-drag, a slide still running when it appeared) is hit where it was
+   * when the band appeared. If the canvas changes size mid-gesture the
+   * centres scale with it, to `rect` -- the box the hit's coordinates were
+   * taken against, measured when the caller has none. With no band to carry
+   * them they are measured here.
    */
-  _selectLightsWhere(hits) {
-    const lights = this.shadowRoot.querySelectorAll('.light');
-    const rect = this._els.canvas.getBoundingClientRect();
+  _selectLightsWhere(hits, rect) {
+    const cached = this._selectionBox && this._selectionBox._hitCentres;
+    const c = cached || this._markerCentres();
+    let kx = 1, ky = 1;
+    if (cached) {
+      const box = rect || this._els.canvas.getBoundingClientRect();
+      if (box.width !== c.w && c.w > 0) kx = box.width / c.w;
+      if (box.height !== c.h && c.h > 0) ky = box.height / c.h;
+    }
     const inside = new Set();
-    lights.forEach(light => {
-      const r = light.getBoundingClientRect();
-      const cx = r.left - rect.left + r.width / 2;
-      const cy = r.top - rect.top + r.height / 2;
-      if (!hits(cx, cy)) return;
+    for (const m of c.list) {
+      if (!hits(m.x * kx, m.y * ky)) continue;
       // Exempt lights are skipped HERE, on the way into `inside`, not from
       // the committed target below -- so the additive base (which may hold an
       // exempt light a long press deliberately put there) survives the band
       // passing back over it.
-      if (this._isSelectableEntity(light.dataset.entity)
-        && !this._isGroupExempt(light.dataset.entity)) {
-        inside.add(light.dataset.entity);
+      if (this._isSelectableEntity(m.id) && !this._isGroupExempt(m.id)) {
+        inside.add(m.id);
       }
-    });
+    }
     const target = this._selectionModeAdditive && this._selectionBase
       ? new Set([...this._selectionBase, ...inside])
       : inside;
@@ -10518,10 +11065,12 @@ class SpatialLightColorCard extends HTMLElement {
   _selectLightsInLasso(points) {
     if (!Array.isArray(points) || points.length < 3) return;
     const pts = points;
-    const rect = this._els.canvas.getBoundingClientRect();
+    // The box the points were taken against (see _extendLasso), else measure.
+    const rect = (this._selectionBox && this._selectionBox._hitRect)
+      || this._els.canvas.getBoundingClientRect();
     const enclosed = SpatialLightColorCard.lassoEnclosure(pts, rect.width, rect.height);
     this._selectLightsWhere((x, y) =>
-      SpatialLightColorCard.pointInPolygon(x, y, pts) || enclosed(x, y));
+      SpatialLightColorCard.pointInPolygon(x, y, pts) || enclosed(x, y), rect);
   }
 
   _selectLightsInBox(left, top, width, height) {
@@ -10873,6 +11422,10 @@ class SpatialLightColorCard extends HTMLElement {
   _renderColorPresets() {
     const configPresets = this._config.color_presets || [];
     const showLive = !!this._config.show_live_colors;
+    // No presets and no live colours can only render '' (filteredLive below is
+    // [] by construction), and _getLiveColors is pure -- so skip its walk over
+    // every light, ~0.4ms of each updateLights at a 6x CPU throttle.
+    if (configPresets.length === 0 && !showLive) return '';
 
     // Always fetch live colors for entity matching (config presets need it too for highlight)
     const allLiveColors = this._getLiveColors();
@@ -11678,6 +12231,14 @@ class SpatialLightColorCard extends HTMLElement {
     this._cfAt = null;
     el.classList.remove('auto-placed');
     el.classList.add('dragged');
+    // The slide runs only on an auto-placed box, as the transition it
+    // replaced lived on '.auto-placed' alone; a script animation does not
+    // follow the class, so a slide still running stops here.
+    if (this._cfSlide) {
+      const slide = this._cfSlide;
+      this._cfSlide = null;
+      slide.cancel();
+    }
   }
 
   /** Drag the floating controls by their grip. */
@@ -11694,12 +12255,19 @@ class SpatialLightColorCard extends HTMLElement {
       if (st) return;
       const host = el.parentElement;
       if (!host) return;
-      // BEFORE the rects are read: '.dragging' kills the left/top transition,
-      // so grabbing the panel mid-slide measures where it is going rather
-      // than where it happens to be this frame. Reading first seeded the
-      // drag from an interpolated position and the box jumped on the first
-      // pointermove.
+      // BEFORE the rects are read: the slide (the running transform
+      // animation; left/top are already at the target) stops here, so
+      // grabbing the panel mid-slide measures where it is going rather than
+      // where it happens to be this frame. Reading first seeded the drag from
+      // an interpolated position and the box jumped on the first pointermove.
+      // '.dragging' stopped it while it was a transition; no rule reaches a
+      // script animation, so it is cancelled right after the class goes on.
       el.classList.add('dragging');
+      if (this._cfSlide) {
+        const slide = this._cfSlide;
+        this._cfSlide = null;
+        slide.cancel();
+      }
       const hb = host.getBoundingClientRect();
       const eb = el.getBoundingClientRect();
       const mX = hb.width - eb.width;
@@ -11870,6 +12438,12 @@ class SpatialLightColorCard extends HTMLElement {
       this._cfAt = null;
       el.classList.remove('auto-placed');
       el.classList.add('dragged');
+      // The slide ran only on an auto-placed box (see _applyFloatingPos).
+      if (this._cfSlide) {
+        const slide = this._cfSlide;
+        this._cfSlide = null;
+        slide.cancel();
+      }
       this._saveFloatingPos({ fx: x / hb.width, fy: y / hb.height });
     });
   }
@@ -11928,6 +12502,13 @@ class SpatialLightColorCard extends HTMLElement {
     el.classList.remove('auto-placed');
     el.style.removeProperty('--cf-x');
     el.style.removeProperty('--cf-y');
+    // A slide still running ends with 'auto-placed', as the transition it
+    // replaced did, and the next placement reads no transform for it.
+    if (this._cfSlide) {
+      const slide = this._cfSlide;
+      this._cfSlide = null;
+      slide.cancel();
+    }
   }
 
   /**
@@ -12087,7 +12668,18 @@ class SpatialLightColorCard extends HTMLElement {
     // is final. Its own inputs are the canvas box and the panel's chrome, which
     // placement never touches, so it settles in one pass rather than starting
     // the measure -> move -> re-measure loop this method's comment forbids.
-    this._fitFloatingControls();
+    // Only while the panel can be SEEN: while it is `.visible` (a band adds
+    // `.selecting` beside it, never instead of it), and until the fade that
+    // hides it is over (`_cfFitUntil`, stamped by updateLights when it drops
+    // `.visible`), because the deselect can resize a panel that is still on
+    // screen. The updateLights that adds `.visible` places it -- so fits it --
+    // in the same pass, and nothing a hidden one is measured for can be seen:
+    // the idle path returns before reading a rect, and a hand-placed box,
+    // which never slides, is re-clamped at its fitted size the moment it
+    // shows. Fitting an invisible box was the forced layout of every
+    // state update with nothing selected (3.7 of placement's 4.2ms per update
+    // at a 6x CPU throttle).
+    if (el.classList.contains('visible') || performance.now() < (this._cfFitUntil || 0)) this._fitFloatingControls();
     if (this._dropStaleFloatingPos()) {
       // BOTH classes, not just the automatic one. They share the left/top
       // rules, so a 'dragged' left behind once _clearAutoPlacement has removed
@@ -12142,16 +12734,40 @@ class SpatialLightColorCard extends HTMLElement {
         if (ms > 0) {
           // Two frames past the fade: the transition starts at the next style
           // flush, not at this call, and the clear must not land on its tail.
-          this._cfClearTimer = setTimeout(() => {
+          // That flush can come late -- a slow tablet still busy with this
+          // very task -- and then the timer fired before the fade had run and
+          // threw the box to its anchor at full opacity. So the timer asks the
+          // fade itself and waits out what is left of it: getAnimations()
+          // flushes style, so a fade no frame has started yet starts there and
+          // reports all of it. Only while the panel is still hiding; one shown
+          // again with nothing to track is handed back as before. An engine
+          // without getAnimations() keeps the timer alone.
+          const clear = () => {
             this._cfClearTimer = null;
             if (!this._els || this._els.controlsFloating !== el) return;
+            let left = 0;
+            const hiding = !el.classList.contains('visible') || el.classList.contains('selecting');
+            // Not in a hidden document: it runs no frames, so its fade stands
+            // still until it shows, and waiting on it re-armed this timer for
+            // as long as the tab stayed hidden. Nobody can see the box move
+            // then, so it is handed back at once, as before.
+            const shown = typeof document === 'undefined' || !document.hidden;
+            if (hiding && shown && typeof el.getAnimations === 'function') {
+              for (const a of el.getAnimations()) {
+                if (a.transitionProperty !== 'opacity' || a.playState !== 'running' || !a.effect) continue;
+                const t = a.effect.getComputedTiming();
+                left = Math.max(left, t.endTime - (t.localTime || 0));
+              }
+            }
+            if (left > 0) { this._cfClearTimer = setTimeout(clear, left + 34); return; }
             // Only an AUTOMATIC placement is ours to clear. Every path that
             // hands the box to the user (a drop, a keyboard nudge on the still
             // focused grip) swaps `auto-placed` for `dragged` and writes its
             // own --cf-x/--cf-y, and stripping those leaves `left: 50%` with
             // `transform: none` -- the box thrown half its width to the right.
             if (el.classList.contains('auto-placed')) this._clearAutoPlacement(el);
-          }, ms + 34);
+          };
+          this._cfClearTimer = setTimeout(clear, ms + 34);
         } else {
           this._clearAutoPlacement(el);
         }
@@ -12215,9 +12831,9 @@ class SpatialLightColorCard extends HTMLElement {
     // swatch, .presets-row is flex-wrap: wrap, and the box grows a row. Fed
     // straight into `my - ph / 2` that slides the panel by half the row on a
     // state change the user cannot connect to it -- and back again when the
-    // lamp turns off, forever, with the left/top transition animating each
-    // one. So the free axis is computed ONCE per selection and then held; it
-    // is still re-clamped every tick, so a growing box cannot push it off
+    // lamp turns off, forever, with a slide animating each one. So the free
+    // axis is computed ONCE per selection and then held; it is still
+    // re-clamped every tick, so a growing box cannot push it off
     // the plan, it is simply not re-centred. Above/below need no equivalent:
     // their free axis uses the panel WIDTH, which is min(420px, 100% - 20px)
     // and moves only when the canvas does -- which is in the key below.
@@ -12348,25 +12964,132 @@ class SpatialLightColorCard extends HTMLElement {
     // catches a re-render, a drag and the two resets, all of which clobber
     // --cf-x/--cf-y behind the back of this guard.
     if (this._cfAt !== at || !el.classList.contains('auto-placed')) {
+      // Where left/top are NOW when it was this method that put them there:
+      // while the box is 'auto-placed' nothing else has written --cf-x/--cf-y
+      // (every other writer swaps the class for 'dragged', every reset drops
+      // it), so they still hold the answer it wrote last.
+      const was = el.classList.contains('auto-placed') ? this._cfAt : null;
       this._cfAt = at;
+      // The slide runs on the compositor (FLIP): left/top jump to the answer,
+      // and the distance is played back as a transform animation from
+      // translate(dx, dy) to the rule's own `transform: none` (el.animate
+      // below; why a script animation, in _styles). It starts where the left/top
+      // transition used to start, so the motion is the same: a placed box (by
+      // us or by hand) from where its left/top are -- for our own placement
+      // the answer written last time, otherwise its computed left/top -- plus
+      // the translate of a slide still running, so a retarget carries on from
+      // where it is; a box at its CSS anchor from `left: 50%` on x -- what
+      // `left` interpolated from -- and in place on y, because `top: auto`
+      // cannot interpolate and snapped. In the panel's own px like
+      // --cf-x/--cf-y, never from its rect, which is in SCREEN px and a
+      // different length on a dashboard that scales the card. The one thing
+      // it does not copy is the shortened duration CSS gives a left/top
+      // transition that heads back to where it started: every slide takes the
+      // full --transition-fast.
+      //
+      // No style flush. The animation starts at the next style pass, whoever
+      // runs it; the transition this replaced needed a forced style + layout
+      // in this task to commit the translate first. The reads below are of
+      // style the rects above have just brought up to date, so they force
+      // nothing: the opacity, as ever; the transform only while a slide may
+      // still be running (`_cfSlide`, dropped when it finishes or is
+      // cancelled); left/top only for a box this method did not place; the
+      // slide's timing only when there is a slide to start.
+      //
       // A panel nobody can see has nowhere to slide FROM. Fading in from
-      // fully hidden, the left/top transition started at wherever the box was
-      // parked -- its CSS anchor, or the last selection's spot -- so the first
-      // visible frames were mid-slide, ~20-50px off target. `.cf-snap` keeps
-      // the opacity fade and drops left/top for exactly one style flush. A
-      // panel that is still visible, even half-faded, slides as before.
-      const unseen = typeof getComputedStyle === 'function'
-        && parseFloat(getComputedStyle(el).opacity) < 0.05;
-      if (unseen) el.classList.add('cf-snap');
+      // fully hidden, the slide started at wherever the box was parked -- its
+      // CSS anchor, or the last selection's spot -- so the first visible
+      // frames were mid-slide, ~20-50px off target. Below 0.05 opacity it
+      // gets no slide and fades in where it is going. A panel that is still
+      // visible, even half-faded, slides as before.
+      const flip = typeof getComputedStyle === 'function';
+      const fcs = flip ? getComputedStyle(el) : null;
+      const unseen = flip && parseFloat(fcs.opacity) < 0.05;
+      const slide = this._cfSlide;
+      const sliding = !!slide;
+      let dx = 0, dy = 0;
+      if (flip && !unseen) {
+        const placed = el.classList.contains('auto-placed') || el.classList.contains('dragged');
+        let bx, by;
+        if (was) {
+          const i = was.indexOf(',');
+          bx = +was.slice(0, i);
+          by = +was.slice(i + 1);
+        } else {
+          bx = parseFloat(fcs.left);
+          by = placed ? parseFloat(fcs.top) : 0;
+        }
+        const tf = placed && sliding ? fcs.transform : null;
+        const m = tf && tf !== 'none' ? new DOMMatrixReadOnly(tf) : null;
+        dx = bx + (m ? m.m41 : 0) - x;
+        dy = placed ? by + (m ? m.m42 : 0) - y : 0;
+      }
+      // .selecting never slides (its rule is 'transition: none', and it is at
+      // opacity 0, so `unseen` already holds); the check keeps a slide off it
+      // whatever its opacity.
+      const go = flip && (dx || dy) && !el.classList.contains('selecting')
+        && typeof el.animate === 'function';
+      // Timed exactly as a CSS animation on the panel would be: the computed
+      // longhands the `.controls-floating` rule derives from --transition-fast
+      // (see _styles), read with the rest, before the first write. Under
+      // prefers-reduced-motion they hold the 0.01ms the global rule pins every
+      // animation-duration to, which el.animate() would never see on its own.
+      // A custom_css that gives the panel animations of its own turns each
+      // longhand into a comma-separated LIST; the slide takes the FIRST item
+      // of each, its unit included. A whole list is not a timing el.animate()
+      // accepts, and the slide would silently have become a jump.
+      let timing = null;
+      if (go) {
+        const first = (v) => {
+          const s = String(v == null ? '' : v);
+          for (let i = 0, depth = 0; i < s.length; i++) {
+            const ch = s[i];
+            if (ch === '(') depth++;
+            else if (ch === ')') depth--;
+            else if (ch === ',' && depth === 0) return s.slice(0, i).trim();
+          }
+          return s.trim();
+        };
+        const ms = (v) => {
+          const t = first(v);
+          return /ms$/.test(t) ? parseFloat(t) : parseFloat(t) * 1000;
+        };
+        // fill 'backwards': through a positive delay (only a custom_css can
+        // give one) the box is held at the slide's START, as the left/top
+        // transition's delay held it, not shown at its target and thrown back
+        // when the slide begins. With no delay there is no before phase, so it
+        // changes nothing; and it does not fill forwards, so a finished slide
+        // holds no transform.
+        timing = {
+          duration: ms(fcs.animationDuration),
+          easing: first(fcs.animationTimingFunction),
+          delay: ms(fcs.animationDelay) || 0,
+          fill: 'backwards',
+          id: 'cf-slide',
+        };
+      }
+      // A slide still running stops here, as the next placement's one-flush
+      // class used to cancel the transition; the new one, if any, starts below.
+      if (slide) {
+        this._cfSlide = null;
+        slide.cancel();
+      }
       el.style.setProperty('--cf-x', `${x}px`);
       el.style.setProperty('--cf-y', `${y}px`);
       el.classList.add('auto-placed');
-      if (unseen) {
-        // The flush commits the new position under `.cf-snap`'s transition
-        // list; removing the class afterwards changes no left/top value, so
-        // nothing starts sliding.
-        void getComputedStyle(el).left;
-        el.classList.remove('cf-snap');
+      if (timing && timing.duration > 0) {
+        // Never replayed: a script animation is not restarted by the card
+        // coming back after a detach, nor by a display:none on it or an
+        // ancestor ending. Two explicit keyframes; the second is the value it
+        // would end on anyway, because 'auto-placed' sets transform: none and
+        // every path that drops that class cancels this.
+        try {
+          const a = el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], timing);
+          a.onfinish = () => { if (this._cfSlide === a) this._cfSlide = null; };
+          this._cfSlide = a;
+        } catch (_) {
+          // An easing this engine cannot parse: no slide, the box just moves.
+        }
       }
     }
   }
@@ -13294,8 +14017,27 @@ class SpatialLightColorCard extends HTMLElement {
   /** Drop every cached light-field intermediate and schedule a repaint. */
   _invalidateLightField() {
     this._fieldOccluders = null;
-    if (this._visPolyCache) this._visPolyCache.clear();
+    this._dropFieldPolys();
     this._requestLightFieldDraw();
+  }
+
+  /**
+   * Empty this card's solved polygons: the per-slot records and the store
+   * behind them (_visibilityPolygonCached), the occluder tokens the store's
+   * keys are made of (_fieldToken), and the per-polygon bounds and Path2D
+   * (_fieldPolyMeta). Run at every point the card's polygon cache has always
+   * been emptied -- setConfig (_invalidateLightField), a canvas-box change,
+   * the editor's light drag, add and remove -- and at teardown, so nothing a
+   * card solved stays referenced once it has left the page, and no card
+   * shares any of it. The store's keys name every input of a solve, so none
+   * of these clears is needed for a correct polygon; they keep what a card
+   * holds to what its current layout uses, as before the store existed.
+   */
+  _dropFieldPolys() {
+    if (this._visPolyCache) this._visPolyCache.clear();
+    if (this._fieldPolys) this._fieldPolys.clear();
+    if (this._fieldTokens) this._fieldTokens.clear();
+    this._fieldPolyInfo = null;
   }
 
   /**
@@ -13333,9 +14075,10 @@ class SpatialLightColorCard extends HTMLElement {
    * including the one the visibilitychange handler fires on the way back.
    * Whichever callback wins cancels the other.
    *
-   * There is no `force` parameter: every draw is a full repaint from current
-   * state, so coalescing two requests into one loses nothing. An earlier
-   * version tracked a sticky force flag that nothing ever read.
+   * There is no `force` parameter: every draw paints from current state --
+   * in full, or by comparing it with what the canvas last showed, never with
+   * the requests -- so coalescing two requests into one loses nothing. An
+   * earlier version tracked a sticky force flag that nothing ever read.
    */
   _requestLightFieldDraw() {
     if (!this._fieldCanvasNeeded || this._fieldFailed) return;
@@ -13395,8 +14138,18 @@ class SpatialLightColorCard extends HTMLElement {
     const w = Math.max(1, Math.round(rect.width * dpr));
     const h = Math.max(1, Math.round(rect.height * dpr));
     if (cv.width !== w || cv.height !== h) {
+      // The in-card field's scratch canvas is its size. This draw repaints in
+      // full, and the next partial one re-creates the scratch at the new size.
+      // Released BEFORE the new size is assigned, so the new backing store and
+      // the old scratch are never held at once (that peak was a whole extra
+      // field-sized store, ~10 MB at the 2.6 Mpx cap, on every resize).
+      if (this._els && cv === this._els.lightField) this._releaseFieldScratch();
       cv.width = w;
       cv.height = h;
+      // Assigning a size wipes the bitmap, so whatever _renderLightField
+      // remembers about what it painted no longer holds. That includes the
+      // 0x0 teardown leaves behind: a reconnect's first draw comes through here.
+      this._fieldGen = (this._fieldGen || 0) + 1;
     }
     // Both canvases are laid out by CSS (inset:0 / 100%), so the CSS box is
     // never pinned to a measured rect here. Pinning it meant a canvas sized
@@ -13411,11 +14164,21 @@ class SpatialLightColorCard extends HTMLElement {
    * y by height) and that is correct: it is one linear map applied to lights,
    * walls and plan alike, and with auto-aspect the percent grid IS the plan
    * grid.
+   *
+   * Besides the blocking `segs`, the record carries every door segment in
+   * either state (`doors`, for _fieldDoorsInReach) and `token`, which names
+   * the exact geometry of every candidate occluder, open doors included, for
+   * this card's polygon store's keys (see _visibilityPolygonCached). `doorKey`
+   * is the draw's own _wallDoorStateKey(), passed in so a draw walks the walls
+   * once rather than once per light.
    */
-  _prepareOccluders(rect) {
+  _prepareOccluders(rect, doorKey) {
     // The door states belong in the cache key: without them, opening a door
-    // would recompute nothing and the shadow would not move.
-    const key = `${this._wallGeomVersion || 0}|${rect.width | 0}x${rect.height | 0}|${this._wallDoorStateKey()}`;
+    // would recompute nothing and the shadow would not move. The rect is
+    // exact, not whole pixels: the segments below are built from the exact
+    // rect, and their token is what the polygon store trusts.
+    const dk = doorKey != null ? doorKey : this._wallDoorStateKey();
+    const key = `${this._wallGeomVersion || 0}|${rect.width}x${rect.height}|${dk}`;
     if (this._fieldOccluders && this._fieldOccluders.key === key) return this._fieldOccluders;
 
     let walls = this._wallsForRender(this._liveWalls());
@@ -13432,6 +14195,8 @@ class SpatialLightColorCard extends HTMLElement {
       walls = walls.slice(0, WALL_CAP);
     }
     const segs = [];
+    const doors = [];
+    let content = '';
     for (const w of walls) {
       const ax = w.x1 / 100 * rect.width;
       const ay = w.y1 / 100 * rect.height;
@@ -13441,12 +14206,36 @@ class SpatialLightColorCard extends HTMLElement {
       // degenerate sweep angles, so drop them here rather than guarding
       // every ray cast.
       if ((bx - ax) * (bx - ax) + (by - ay) * (by - ay) < 0.0625) continue;
+      // Exact coordinates, so the token means "these pixels", not "similar".
+      content += `${ax},${ay},${bx},${by}${w._door ? 'd' : ''};`;
+      const blocks = this._wallBlocks(w);
+      if (w._door) doors.push({ ax, ay, bx, by, blocks });
       // A door standing open is simply not an occluder.
-      if (!this._wallBlocks(w)) continue;
+      if (!blocks) continue;
       segs.push({ ax, ay, bx, by });
     }
-    this._fieldOccluders = { key, segs };
+    this._fieldOccluders = { key, segs, doors, token: this._fieldToken(content) };
     return this._fieldOccluders;
+  }
+
+  /**
+   * A short token per distinct string, for keys of this card's polygon store
+   * (_visibilityPolygonCached). Interned, not hashed: a collision would hand
+   * one wall layout another's shadows. Tokens are never reused -- the counter
+   * only grows, also when the table is emptied (bounded here, and by
+   * _dropFieldPolys) -- so an emptied table can only cost cache misses, never
+   * a wrong hit.
+   */
+  _fieldToken(content) {
+    const table = this._fieldTokens || (this._fieldTokens = new Map());
+    let token = table.get(content);
+    if (token === undefined) {
+      if (table.size >= 64) table.clear();
+      this._fieldTokenSeq = (this._fieldTokenSeq || 0) + 1;
+      token = `#${this._fieldTokenSeq}`;
+      table.set(content, token);
+    }
+    return token;
   }
 
   /**
@@ -13505,6 +14294,11 @@ class SpatialLightColorCard extends HTMLElement {
 
     const centred = shape === 'round' || shape === 'oval' || shape === 'custom';
     let sx, sy, footprint = null, disc = false, linear = false;
+    // What the footprint IS, as content, for the polygon store's key. The old
+    // key named it only by `shape`, which was safe only because every
+    // setConfig emptied the cache; with the footprint in it, the key names
+    // every input of the solve and no clearing site is load-bearing.
+    let fpSig = 'd';
 
     if (shape === 'round') {
       sx = sy = width / 2; disc = true;
@@ -13514,6 +14308,10 @@ class SpatialLightColorCard extends HTMLElement {
       sx = sy = width / 2;
       footprint = this._customFootprint(gc);
       if (!footprint) disc = true;
+      // The resample is a pure function of the configured points. Spelled
+      // out rather than interned: a plan with more distinct shapes than the
+      // token table holds would otherwise mint new tokens every draw.
+      else fpSig = `c${JSON.stringify(gc.custom_shape)}`;
     } else {
       // Directional trapezoid. Far half-width is the full configured width;
       // the near half-width comes from the same spread/start_width maths the
@@ -13537,6 +14335,7 @@ class SpatialLightColorCard extends HTMLElement {
       }
       near = Math.max(0.0001, Math.min(1, near));
       footprint = [[-near, 0], [near, 0], [1, 1], [-1, 1]];
+      fpSig = `t${near}`;
     }
 
     // Quantize the frame to 4px buckets. `scale_with_brightness` sweeps a
@@ -13551,18 +14350,9 @@ class SpatialLightColorCard extends HTMLElement {
     // 20000px is far beyond any real canvas and keeps the step well clear of 0.
     const q = (v) => Math.min(20000, Math.max(4, Math.round(v / 4) * 4));
 
-    // Gradient extent in LOCAL units. Most shapes let CSS resolve
-    // `radial-gradient(... farthest-corner)`, which for a box measured from
-    // its own corner works out to SQRT2 in this frame. `semicone` is the
-    // exception: _updateGlow sizes its gradient explicitly as
-    // `radial-gradient(${50 + sw*40}% 70% at 50% 0%)`, so it needs its own
-    // radii or its falloff runs about twice as far as the DOM renderer's.
-    let gradRx = Math.SQRT2, gradRy = Math.SQRT2;
-    if (shape === 'semicone') {
-      const sw = (gc && gc.start_width > 0) ? gc.start_width : 0.35;
-      gradRx = (50 + sw * 40) / 50;
-      gradRy = 0.7;
-    }
+    // No gradient extent here: the gradient's radius is 1 local unit for every
+    // shape, and _fillFieldPolygon says why the SQRT2 / semicone radii that
+    // used to be worked out here never reached a pixel.
 
     // Cached here rather than recomputed per sweep; the polygon solver uses it
     // as the occluder reach bound.
@@ -13578,8 +14368,7 @@ class SpatialLightColorCard extends HTMLElement {
 
     return {
       x, y, rot, sx: q(sx), sy: q(sy),
-      centred, disc, footprint, footprintMaxR, linear, alpha, falloff, stops, shape,
-      gradRx, gradRy,
+      centred, disc, footprint, footprintMaxR, fpSig, linear, alpha, falloff, stops, shape,
     };
   }
 
@@ -13648,27 +14437,93 @@ class SpatialLightColorCard extends HTMLElement {
    */
   /**
    * Cached wrapper around the solver. The polygon depends only on geometry —
-   * position, frame, shape and walls — never on colour, brightness alpha or
-   * selection, so a colour change or a selection change repaints without
-   * re-solving anything.
+   * position, frame, footprint and the occluders in reach — never on colour,
+   * brightness alpha or selection, so a colour change or a selection change
+   * repaints without re-solving anything.
+   *
+   * Two levels, both this card's own. Solved polygons live in `_fieldPolys`,
+   * keyed on CONTENT: the occluders' token (their exact pixel geometry, so
+   * walls, rotation and rect are all in it), the states of only the doors
+   * this light can reach, the frame exactly, and the footprint. That is every
+   * input of _computeVisibilityPolygon, so a hit is always the polygon a
+   * fresh solve would give: a door opening re-solves only the lights it can
+   * reach, and closing it again re-solves nothing. The origin is exact where
+   * the old key rounded it to whole pixels, so a light that moved half a
+   * pixel never gets the polygon solved before it moved.
+   *
+   * In front of the store, `_visPolyCache` holds the last answer per fill
+   * slot, so a steady redraw compares a few numbers instead of building a key
+   * string per light.
+   *
+   * Nothing here is shared with another card, and nothing outlives this
+   * card's stay on the page: _dropFieldPolys empties both levels wherever the
+   * card's polygon cache has always been emptied (setConfig, a canvas-box
+   * change, the editor's light edits) and at teardown.
    */
-  _visibilityPolygonCached(em, segs, rect, cacheKey) {
-    if (!this._visPolyCache) this._visPolyCache = new Map();
-    const key = `${cacheKey}|${this._wallGeomVersion || 0}|${this._wallDoorStateKey()}`
-      + `|${rect.width | 0}x${rect.height | 0}`
-      + `|${Math.round(em.x)},${Math.round(em.y)}|${em.sx},${em.sy}|${em.rot.toFixed(4)}|${em.shape}`;
-    const hit = this._visPolyCache.get(key);
-    if (hit) return hit;
-    const poly = this._computeVisibilityPolygon(em, segs);
-    // Plain size cap rather than true LRU: the working set is one entry per
-    // light per frame, so anything beyond a few hundred is stale by
-    // definition.
-    // Sized above one frame's worst-case working set: lights x samples x
-    // (1 + ambient). At 256 a 12-light, 9-sample, ambient config evicted
-    // everything it had just computed and the cache became pure overhead.
-    if (this._visPolyCache.size > 4096) this._visPolyCache.clear();
-    this._visPolyCache.set(key, poly);
+  _visibilityPolygonCached(em, occ, slot) {
+    const slots = this._visPolyCache || (this._visPolyCache = new Map());
+    const last = slots.get(slot);
+    if (last && last.occ === occ && last.x === em.x && last.y === em.y && last.sx === em.sx
+        && last.sy === em.sy && last.rot === em.rot && last.shape === em.shape && last.fp === em.fpSig) {
+      return last.poly;
+    }
+    const key = `${occ.token}|${this._fieldDoorsInReach(em, occ.doors)}|${em.x},${em.y}`
+      + `|${em.sx},${em.sy}|${em.rot}|${em.shape}|${em.fpSig}`;
+    const store = this._fieldPolys || (this._fieldPolys = new Map());
+    let poly = store.get(key);
+    if (poly) {
+      // Re-inserted below: most recently used last, so eviction takes the first.
+      store.delete(key);
+    } else {
+      poly = this._computeVisibilityPolygon(em, occ.segs);
+      // Bounded for memory: on a ~60-light plan a polygon averages ~180
+      // vertices, ~2.9 KB of coordinates plus its Path2D, and the sets for
+      // every rect and door state the card has drawn stay until a clear.
+      // 2048 -- half the 4096 the per-card cache before it allowed -- still
+      // holds two full sets of a 50-light, 9-sample, ambient card (lights x
+      // samples x (1 + ambient) = 900). Steady redraws never get here -- the
+      // slot records above answer them -- so a card that outgrows it
+      // re-solves on a change, never per frame. The least recently used
+      // entry goes first.
+      if (store.size >= 2048) store.delete(store.keys().next().value);
+    }
+    store.set(key, poly);
+    if (slots.size > 4096) slots.clear();
+    slots.set(slot, {
+      occ, x: em.x, y: em.y, sx: em.sx, sy: em.sy, rot: em.rot, shape: em.shape, fp: em.fpSig, poly,
+    });
     return poly;
+  }
+
+  /**
+   * The doors this emitter's solve can see, with their states, as a key part.
+   * A door out of reach cannot change the polygon -- open, its segment is
+   * absent; closed, the solver culls it -- so leaving it out of the key means
+   * a door opening re-solves only the lights around it, not the whole plan.
+   *
+   * This MUST stay the solver's own cull (_computeVisibilityPolygon): the same
+   * local transform, reach bound and degenerate drop, on the same numbers. A
+   * door the solver would keep but this skipped would be a stale shadow.
+   */
+  _fieldDoorsInReach(em, doors) {
+    if (!doors.length) return '';
+    const cos = Math.cos(em.rot), sin = Math.sin(em.rot);
+    const isx = 1 / em.sx, isy = 1 / em.sy;
+    const maxR = em.disc ? 1 : (em.footprintMaxR || Math.SQRT2);
+    let sig = '';
+    for (let i = 0; i < doors.length; i++) {
+      const s = doors[i];
+      const adx = s.ax - em.x, ady = s.ay - em.y;
+      const bdx = s.bx - em.x, bdy = s.by - em.y;
+      const ax = (adx * cos + ady * sin) * isx;
+      const ay = (-adx * sin + ady * cos) * isy;
+      const bx = (bdx * cos + bdy * sin) * isx;
+      const by = (-bdx * sin + bdy * cos) * isy;
+      const d2 = this._distSqOriginToSeg(ax, ay, bx, by);
+      if (d2 > maxR * maxR || d2 < 2.5e-7) continue;
+      sig += s.blocks ? `${i}+` : `${i}-`;
+    }
+    return sig;
   }
 
   _computeVisibilityPolygon(em, segs) {
@@ -13790,6 +14645,21 @@ class SpatialLightColorCard extends HTMLElement {
    * Lights accumulate with `lighter` so overlapping colours add; the layer as
    * a whole then composites over the plan with `mix-blend-mode` (screen by
    * default, which tints the plan without crushing its own darks).
+   *
+   * Every fill is worked out first (`fills`, in paint order), then painted.
+   * The in-card canvas outside wall mode paints INCREMENTALLY: the last
+   * finished draw's fills are kept in `_fieldPrev`, and a draw whose canvas,
+   * config, walls and doors match it repaints only the rectangle where a fill
+   * changed, appeared or went (_paintFieldRegion), or nothing at all when
+   * nothing did. updateLights asks for a draw on every relevant state change,
+   * and most of them change one light, yet every draw used to clear and refill
+   * the whole canvas. Where the canvas is not GPU-accelerated (a blocklisted
+   * tablet GPU) that raster runs on the main thread: Paint phases of ~535 ms
+   * each at a 6x CPU throttle, measured on a ~60-light plan turned to
+   * portrait. Everything else -- the wall editor's canvas, wall mode, a first
+   * draw, a resize, a selection change that dims every other light, a draw
+   * that changes something while the page is hidden -- repaints in full,
+   * exactly as before.
    */
   _renderLightField(targetCanvas, targetRect, view) {
     if (this._fieldFailed) return;
@@ -13812,28 +14682,49 @@ class SpatialLightColorCard extends HTMLElement {
     const canvasRect = (view && view.canvasRect) || rect;
     const dpr = this._sizeFieldCanvas(cv, canvasRect,
       view ? SpatialLightColorCard.EDITOR_PIXEL_BUDGET : 0);
+    // The box the card's own field is now sized and drawn for, numbered: the
+    // canvas observer skips its first repaint only after a draw for the very
+    // box it reports (see _takeCanvasRepaint).
+    if (!view && this._els && cv === this._els.lightField) {
+      this._fieldDrawSeq = (this._fieldDrawSeq || 0) + 1;
+      this._fieldDrawn = { w: rect.width, h: rect.height, seq: this._fieldDrawSeq };
+    }
     const lf = this._config.light_field;
 
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, canvasRect.width, canvasRect.height);
-    if (view) ctx.translate(view.panX || 0, view.panY || 0);
+    // What the canvas holds is trusted again only once this draw finishes, so
+    // a draw that throws part-way leaves nothing for the next one to diff.
+    const prev = this._fieldPrev;
+    this._fieldPrev = null;
 
     // Wall drawing can be armed with diffusion switched off; then the canvas
     // exists only to show the geometry.
     if (!this._fieldActive) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, canvasRect.width, canvasRect.height);
+      if (view) ctx.translate(view.panX || 0, view.panY || 0);
       this._drawFieldWalls(ctx, rect);
       return;
     }
 
-    const occ = this._prepareOccluders(rect);
-    ctx.globalCompositeOperation = lf.blend === 'screen' ? 'screen' : 'lighter';
+    // One walk of the walls per draw; every light used to take its own, for
+    // its cache key.
+    const doorKey = this._wallDoorStateKey();
+    const occ = this._prepareOccluders(rect, doorKey);
+    const blend = lf.blend === 'screen' ? 'screen' : 'lighter';
 
     const samples = lf.samples;
     const srcR = lf.source_radius;
+    const fills = [];
+    // Fills are told apart by slot name below, so an entity listed twice
+    // (setConfig does not dedupe) needs a name per listing.
+    const listed = new Map();
 
     for (const entityId of this._config.entities) {
       const st = this._hass.states[entityId];
       if (!st) continue;
+      const nth = (listed.get(entityId) || 0) + 1;
+      listed.set(entityId, nth);
+      const tag = nth === 1 ? entityId : `${entityId}~${nth}`;
       const [domain] = entityId.split('.');
       const isScene = domain === 'scene';
       const isOn = st.state === 'on' || isScene;
@@ -13850,8 +14741,8 @@ class SpatialLightColorCard extends HTMLElement {
       // cannot drift apart again the way they did over this exact question.
       const ratio = this._brightnessRatio(st.attributes);
 
-      let rgb = gc && gc.color ? this._parseColorToRGB(gc.color) : null;
-      if (!rgb) rgb = this._parseColorToRGB(this._resolveEntityColor(entityId, true, st.attributes));
+      let rgb = gc && gc.color ? this._fieldRGB(gc.color) : null;
+      if (!rgb) rgb = this._fieldRGB(this._resolveEntityColor(entityId, true, st.attributes));
       if (!rgb) rgb = { r: 255, g: 165, b: 0 };
 
       const em = this._getFieldEmitter(entityId, gc, rect, ratio);
@@ -13878,10 +14769,12 @@ class SpatialLightColorCard extends HTMLElement {
           ox += Math.cos(a) * srcR;
           oy += Math.sin(a) * srcR;
         }
-        const sub = { ...em, x: ox, y: oy };
-        const poly = this._visibilityPolygonCached(sub, occ.segs, rect, `${entityId}#${s}`);
+        // A single sample IS the emitter; only jittered taps need a copy.
+        const sub = n === 1 ? em : { ...em, x: ox, y: oy };
+        const slot = `${tag}#${s}`;
+        const poly = this._visibilityPolygonCached(sub, occ, slot);
         if (poly.length < 6) continue;
-        this._fillFieldPolygon(ctx, sub, poly, rgb, alpha / n);
+        fills.push({ slot, em: sub, poly, rgb, alpha: alpha / n, bb: null });
 
         if (lf.ambient > 0) {
           const amb = {
@@ -13889,66 +14782,558 @@ class SpatialLightColorCard extends HTMLElement {
             sx: Math.round(sub.sx * lf.ambient_reach),
             sy: Math.round(sub.sy * lf.ambient_reach),
           };
-          const apoly = this._visibilityPolygonCached(amb, occ.segs, rect, `${entityId}#a${s}`);
+          const aslot = `${tag}#a${s}`;
+          const apoly = this._visibilityPolygonCached(amb, occ, aslot);
           if (apoly.length >= 6) {
-            this._fillFieldPolygon(ctx, amb, apoly, rgb, (alpha * lf.ambient) / n);
+            fills.push({ slot: aslot, em: amb, poly: apoly, rgb, alpha: (alpha * lf.ambient) / n, bb: null });
           }
         }
       }
     }
 
+    // Incremental painting is for the in-card canvas only. The editor's
+    // canvas pans and zooms, and in wall mode the hover, selection and
+    // handles drawn over the walls are not part of what is compared below.
+    let next = null;
+    if (!targetCanvas && !view && !this._wallEditMode) {
+      const scaled = lf.render_scale < 1;
+      // The option was turned off again (setConfig): its buffer goes now
+      // rather than at teardown.
+      if (!scaled && this._fieldBuffer && this._fieldBuffer.width) {
+        this._fieldBuffer.width = 0;
+        this._fieldBuffer.height = 0;
+      }
+      if (this._fieldWatched !== cv) {
+        // A lost context comes back blank, and painting only what changed
+        // onto that would leave the rest of the plan dark.
+        cv.addEventListener('contextrestored', () => {
+          this._fieldGen = (this._fieldGen || 0) + 1;
+        });
+        this._fieldWatched = cv;
+      }
+      const W = cv.width, H = cv.height;
+      const bySlot = new Map();
+      for (const f of fills) {
+        f.bb = this._fieldFillBounds(f.em, f.poly, dpr, W, H);
+        bySlot.set(f.slot, f);
+      }
+      // Everything the walls and the fills' placement depend on that a fill
+      // does not carry. The config OBJECT stands for every setting (setConfig
+      // always builds a new one) and the occluder record for the wall list
+      // itself, which a wall drag changes without a new config. The first
+      // draw after the page hides repaints in full (as does every later one
+      // that changes something while it stays hidden: no partial repaint runs
+      // then, below), and so does the first one after it shows again (the
+      // visibilitychange handler bumps _fieldGen): Chrome may move a hidden
+      // canvas between GPU and software raster, and the same fills rastered by
+      // the two differ by up to 13 levels (measured), so a rectangle must not
+      // be patched across a switch.
+      const hidden = typeof document !== 'undefined' && document.hidden ? 'h' : '';
+      // The walls' colour as the field resolves it now, as a full repaint
+      // strokes them. A CSS system colour (CanvasText, ...) follows the card's
+      // color-scheme and currentColor its text colour, and both can change
+      // under an unchanged config -- a theme switch, or the style pass that
+      // lands just after the first draw -- which a full repaint picks up on
+      // every wall, so a change repaints in full. The default is
+      // _drawFieldWalls' own outside wall mode, the only mode this path runs in.
+      ctx.save();
+      ctx.strokeStyle = 'rgba(160,170,185,0.5)';
+      if (lf.wall_color) ctx.strokeStyle = lf.wall_color;
+      const wallStyle = ctx.strokeStyle;
+      ctx.restore();
+      const key = `${W}x${H}|${dpr}|${rect.width}x${rect.height}|${this._fieldGen || 0}`
+        + `|${this._wallGeomVersion || 0}|${doorKey}|${this._planRotation()}|${hidden}|${wallStyle}`;
+      // `partials`: partial repaints since the last full one (FIELD_PARTIAL_MAX).
+      next = { cv, cfg: this._config, occ, key, fills: bySlot, partials: 0 };
+      if (prev && prev.cv === cv && prev.cfg === next.cfg && prev.occ === occ && prev.key === key) {
+        const dirty = this._fieldDirtyRect(prev.fills, bySlot);
+        if (!dirty) {
+          next.partials = prev.partials;
+          this._fieldPrev = next;
+          return;
+        }
+        // Never while the page is hidden: a hidden draw that changes
+        // something repaints in full, as v1.56.3 did. A partial one would
+        // re-create the field-sized scratch the hide just dropped, for a page
+        // nobody can see.
+        if (!scaled && !hidden && prev.partials < SpatialLightColorCard.FIELD_PARTIAL_MAX
+            && this._paintFieldRegion(ctx, cv, dpr, rect, fills, dirty, blend, wallStyle)) {
+          next.partials = prev.partials + 1;
+          this._fieldPrev = next;
+          return;
+        }
+      }
+      if (scaled && this._paintFieldScaled(ctx, cv, dpr, rect, fills, blend, lf.render_scale)) {
+        this._fieldPrev = next;
+        return;
+      }
+    }
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, canvasRect.width, canvasRect.height);
+    if (view) ctx.translate(view.panX || 0, view.panY || 0);
+    ctx.globalCompositeOperation = blend;
+    for (const f of fills) this._fillFieldPolygon(ctx, f.em, f.poly, f.rgb, f.alpha, f.slot);
     ctx.globalCompositeOperation = 'source-over';
     this._drawFieldWalls(ctx, rect);
+    this._fieldPrev = next;
+  }
+
+  /**
+   * The device-pixel rectangle a draw has to repaint, or null when no fill
+   * changed: the union of the old and new bounds of every fill that differs
+   * from the last draw's, appeared, or went. A pixel outside it is touched by
+   * exactly the fills that touched it last time, unchanged and in the same
+   * order -- the same config object fixes the order -- so it already holds
+   * what the draw that last painted it put there: a full repaint's value, or
+   * a partial one's, which the fill clip can leave up to 16 levels off it
+   * (_paintFieldRegion). The order matters because `lighter` rounds to 8 bits
+   * after every fill: the same fills in another order can differ by a level.
+   */
+  _fieldDirtyRect(prev, cur) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    const grow = (bb) => {
+      if (!bb) return;
+      if (bb[0] < x0) x0 = bb[0];
+      if (bb[1] < y0) y0 = bb[1];
+      if (bb[2] > x1) x1 = bb[2];
+      if (bb[3] > y1) y1 = bb[3];
+    };
+    for (const f of cur.values()) {
+      const p = prev.get(f.slot);
+      // Everything _fillFieldPolygon reads. `stops` is the config's own array,
+      // so identity is enough under the same config object.
+      if (p && p.poly === f.poly && p.alpha === f.alpha
+          && p.rgb.r === f.rgb.r && p.rgb.g === f.rgb.g && p.rgb.b === f.rgb.b
+          && p.em.x === f.em.x && p.em.y === f.em.y && p.em.rot === f.em.rot
+          && p.em.sx === f.em.sx && p.em.sy === f.em.sy && p.em.linear === f.em.linear
+          && p.em.falloff === f.em.falloff && p.em.stops === f.em.stops) continue;
+      grow(f.bb);
+      if (p) grow(p.bb);
+    }
+    for (const [slot, p] of prev) {
+      if (!cur.has(slot)) grow(p.bb);
+    }
+    return x0 < x1 && y0 < y1 ? [x0, y0, x1, y1] : null;
+  }
+
+  /**
+   * At most this many partial repaints (_paintFieldRegion) in a row; the next
+   * draw that paints anything repaints in full. On one backend a partial
+   * repaint differs from a full one only by the fill clip's own difference
+   * (_paintFieldRegion). Chrome can also move the field canvas or its scratch
+   * alone between GPU and software raster (memory pressure, a lost GPU
+   * process; nothing the card does): the two rasterise the same fills up to
+   * ~13 levels apart, a seam at the rectangle's edge, and the card cannot see
+   * the move. This bounds how long the clip's difference, and such a seam, can
+   * stay on screen: 32 painting draws, a few seconds of a staggered scene or
+   * the next ~30 state changes on a quiet plan, and any full repaint ends both
+   * sooner (a selection change that dims every light, a resize, a setConfig, a
+   * hidden period). The count is NOT
+   * reset when the scratch is re-created: a new scratch can land on another
+   * backend than the field just as an old one can be moved, so re-creating
+   * it proves nothing about the seam. (It also used to happen after every 2s
+   * idle, a wall tablet's normal rhythm, and re-basing there would have made
+   * nearly every repaint a full one.)
+   */
+  static FIELD_PARTIAL_MAX = 32;
+
+  /**
+   * How long the field's scratch canvas (_fieldScratchCanvas) is kept with no
+   * partial repaint: 30 seconds while the page can be seen. The 2 seconds is
+   * a guard and nothing more: no partial repaint runs while the page is
+   * hidden, and the visibilitychange handler drops the scratch and its timer
+   * as the page hides, so the idle check meets a hidden page only if the page
+   * hid without that handler running.
+   */
+  static FIELD_SCRATCH_IDLE_MS = 30000;
+  static FIELD_SCRATCH_HIDDEN_MS = 2000;
+
+  /**
+   * Repaint one device-pixel rectangle of the in-card field. Returns false,
+   * having painted nothing, when a full repaint would cost about as much.
+   *
+   * The rectangle is composed on a same-size scratch canvas at the same device
+   * coordinates and copied in 1:1: every fill that reaches it, in the original
+   * order, then the walls. The FILLS are clipped to the rectangle (an integer
+   * device-pixel rect), so a software raster fills the rectangle rather than
+   * each fill's whole area: a declared look change. Unclipped, it matched a
+   * full repaint exactly (0 differing pixels over 7 rectangles, GPU and
+   * software canvas). Clipped, over 711 lockstep steps in Chrome, a pixel came
+   * out up to 16 premultiplied levels off it (software canvas; 9 on GPU),
+   * ~90.5% of differing pixels by 1 level and 97.4% within 2, the most at
+   * polygon and shadow edges and by walls (fill interiors at most 3), all
+   * inside repainted rectangles. A refill composes its rectangle afresh (one
+   * alone reached 12), so the levels do not add up; the area does, to ~2500
+   * device pixels, until a full repaint at most FIELD_PARTIAL_MAX painting
+   * draws later. Walls stay unclipped (a clip moved their strokes by up to 91
+   * levels), the scratch full size (a rectangle-sized one shifts the dither:
+   * ~27000 px off, 29 levels if aligned).
+   *
+   * `wallStyle` is the walls' colour as the field's own context resolved it.
+   */
+  _paintFieldRegion(ctx, cv, dpr, rect, fills, dirty, blend, wallStyle) {
+    const [x0, y0, x1, y1] = dirty;
+    const w = x1 - x0, h = y1 - y0;
+    const meets = (b) => b && b[0] < x1 && b[2] > x0 && b[1] < y1 && b[3] > y0;
+    let part = 2 * w * h, all = 0;
+    for (const f of fills) {
+      if (!f.bb) continue;
+      const a = (f.bb[2] - f.bb[0]) * (f.bb[3] - f.bb[1]);
+      all += a;
+      if (meets(f.bb)) part += a;
+    }
+    // `part` adds the rectangle's clear and copy to the fills that reach it.
+    // For one changed light it came to 14-85% of `all` (median 60%) on a
+    // ~60-light plan, turned or not; past 85% the full repaint is simpler.
+    if (part > 0.85 * all) return false;
+    const sc = this._fieldScratchCanvas(cv.width, cv.height);
+    const sctx = sc && sc.getContext('2d');
+    if (!sctx) return false;
+    // A lost context paints nothing, and copying from it would punch a hole.
+    if ((sctx.isContextLost && sctx.isContextLost()) || (ctx.isContextLost && ctx.isContextLost())) {
+      this._releaseFieldScratch();
+      this._fieldScratch = null;
+      return false;
+    }
+
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    sctx.clearRect(x0, y0, w, h);
+    // A DECLARED look change (not exact; see the doc above): the FILLS are
+    // clipped to the rectangle, an integer device-pixel rect, so a software
+    // raster of each one covers the rectangle rather than the fill's whole
+    // area. Under a clip the same fills came out up to 16 levels off a full
+    // repaint, almost always 1 (measured); the walls below stay unclipped,
+    // because a clip moved their strokes by up to 91 levels.
+    sctx.save();
+    // The scratch is KEPT between repaints, so a throw in the loop below
+    // must not leave this clip, and the save under it, on its context for
+    // the next repaint to clear and stroke the walls under. The finally
+    // undoes ONE save: enough for a throw before a fill saves its own state.
+    // A throw inside _fillFieldPolygon after its own save() leaves one level
+    // behind; _requestLightFieldDraw's catch then latches _fieldFailed, and
+    // the scratch is made afresh before the field paints again.
+    try {
+      sctx.beginPath();
+      sctx.rect(x0, y0, w, h);
+      sctx.clip();
+      sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      sctx.globalCompositeOperation = blend;
+      for (const f of fills) {
+        if (meets(f.bb)) this._fillFieldPolygon(sctx, f.em, f.poly, f.rgb, f.alpha, f.slot);
+      }
+    } finally {
+      sctx.restore();
+    }
+    sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    sctx.globalCompositeOperation = 'source-over';
+    // In the colour the FIELD resolved (wallStyle, _renderLightField): the
+    // scratch is not in the document, so a colour that depends on the canvas
+    // element resolves to another one here (CanvasText under a dark scheme:
+    // white on the field, black on the scratch).
+    this._drawFieldWalls(sctx, rect, wallStyle);
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.clearRect(x0, y0, w, h);
+    ctx.drawImage(sc, x0, y0, w, h, x0, y0, w, h);
+    return true;
+  }
+
+  /**
+   * Device-pixel bounds of one fill on a w x h canvas, or null when it lands
+   * entirely off it: the polygon's local box through the fill's frame, grown
+   * 2px for antialiasing and snapped outward. A fill whose bounds miss a
+   * rectangle touches no pixel inside it.
+   */
+  _fieldFillBounds(em, poly, dpr, w, h) {
+    const lb = this._fieldPolyMeta(poly).lb;
+    const c = Math.cos(em.rot), s = Math.sin(em.rot);
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let i = 0; i < 4; i++) {
+      const u = (i & 1 ? lb[2] : lb[0]) * em.sx;
+      const v = (i & 2 ? lb[3] : lb[1]) * em.sy;
+      const X = dpr * (em.x + u * c - v * s);
+      const Y = dpr * (em.y + u * s + v * c);
+      if (X < x0) x0 = X;
+      if (X > x1) x1 = X;
+      if (Y < y0) y0 = Y;
+      if (Y > y1) y1 = Y;
+    }
+    x0 = Math.max(0, Math.floor(x0) - 2);
+    y0 = Math.max(0, Math.floor(y0) - 2);
+    x1 = Math.min(w, Math.ceil(x1) + 2);
+    y1 = Math.min(h, Math.ceil(y1) + 2);
+    return x0 < x1 && y0 < y1 ? [x0, y0, x1, y1] : null;
+  }
+
+  /**
+   * The off-screen canvas _paintFieldRegion composes on, the field's size so
+   * every fill lands on the same device pixels. Made on first use and KEPT
+   * while the card is connected and the page can be seen. It goes (zeroed,
+   * and rebuilt by the next partial repaint):
+   * - when the page hides (the visibilitychange handler); no partial repaint
+   *   runs while it is hidden and the first draw after it shows again is
+   *   full, so it is not made again until the page can be seen;
+   * - at teardown (_releaseFieldBuffers);
+   * - when the field's backing store changes size (_sizeFieldCanvas); that
+   *   draw repaints in full, and the next partial one needs the new size;
+   * - FIELD_SCRATCH_IDLE_MS (30 s) after the last partial repaint, so a plan
+   *   nobody touches does not hold two backing stores for long;
+   * - FIELD_SCRATCH_HIDDEN_MS (2 s) after it if the idle check finds the
+   *   page hidden: a guard only, since none is drawn while hidden and the
+   *   hide has already dropped it (2 s is when every release used to come).
+   * It used to go 2 s after the last partial repaint, so a wall tablet whose
+   * updates arrive further apart re-allocated the whole backing store (~10 MB
+   * at the 2.6 Mpx cap) on every update and dropped it again, and a release
+   * was often followed within milliseconds by a reduce-memory garbage
+   * collection (7 of 16, 7-53 ms each, at a 6x CPU throttle). 30 s keeps it
+   * through a run of updates -- a scene, a staggered transition, a slider
+   * drag -- and still frees it within half a minute of the plan going quiet;
+   * updates further apart than that pay the allocation, as every update
+   * used to. Keeping it changes no pixel: nothing it holds outside the
+   * rectangle being repainted reaches the field -- _paintFieldRegion clears
+   * that rectangle, redraws everything meeting it and copies only it -- and
+   * every context state it draws with is set there or saved and restored.
+   */
+  _fieldScratchCanvas(w, h) {
+    if (!this._fieldScratch) {
+      if (typeof document === 'undefined') return null;
+      this._fieldScratch = document.createElement('canvas');
+    }
+    const sc = this._fieldScratch;
+    if (sc.width !== w || sc.height !== h) {
+      sc.width = w;
+      sc.height = h;
+    }
+    this._fieldScratchUsed = this._fieldNow();
+    // One pending check at a time, re-arming itself, so a partial repaint
+    // costs a clock read rather than a clearTimeout/setTimeout pair.
+    if (this._fieldScratchTimer == null) this._armFieldScratchRelease();
+    return sc;
+  }
+
+  /**
+   * The idle release behind _fieldScratchCanvas: a timer that frees the
+   * scratch once it has gone unused for the limit that applies when it fires
+   * (hidden or not), and otherwise waits out what is left of that limit.
+   */
+  _armFieldScratchRelease() {
+    const limit = () => (typeof document !== 'undefined' && document.hidden
+      ? SpatialLightColorCard.FIELD_SCRATCH_HIDDEN_MS
+      : SpatialLightColorCard.FIELD_SCRATCH_IDLE_MS);
+    const check = () => {
+      this._fieldScratchTimer = null;
+      const left = limit() - (this._fieldNow() - (this._fieldScratchUsed || 0));
+      if (left <= 0) this._releaseFieldScratch();
+      else this._fieldScratchTimer = setTimeout(check, left);
+    };
+    this._fieldScratchTimer = setTimeout(check, limit());
+  }
+
+  /** The clock of the scratch's idle release, in ms. */
+  _fieldNow() {
+    return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  }
+
+  /** Zero the scratch canvas's backing store; it is rebuilt on next use. */
+  _releaseFieldScratch() {
+    if (this._fieldScratchTimer != null) {
+      clearTimeout(this._fieldScratchTimer);
+      this._fieldScratchTimer = null;
+    }
+    if (this._fieldScratch) {
+      this._fieldScratch.width = 0;
+      this._fieldScratch.height = 0;
+    }
+  }
+
+  /**
+   * Teardown: zero the off-screen canvases beside the field's own, for the
+   * same reason it is zeroed (section 8f: iOS Safari accounts canvas memory
+   * across the whole dashboard, and HA recreates the preview card on every
+   * keystroke).
+   */
+  _releaseFieldBuffers() {
+    this._releaseFieldScratch();
+    if (this._fieldBuffer) {
+      this._fieldBuffer.width = 0;
+      this._fieldBuffer.height = 0;
+    }
+  }
+
+  /**
+   * `light_field.render_scale` below 1: the pools are painted into a buffer
+   * that fraction of the canvas's size and stretched over it (bilinear), and
+   * the walls are stroked at full resolution on top, so they stay crisp. Fill
+   * cost falls with the square of the scale -- a quarter at 0.5 -- and the
+   * price is softer shadow edges, which is why it is opt-in and 1 (off) is
+   * the default. Every draw that paints at all repaints in full; only the
+   * nothing-changed skip applies. Wall mode and the full-size editor paint at
+   * full resolution.
+   */
+  _paintFieldScaled(ctx, cv, dpr, rect, fills, blend, scale) {
+    const bw = Math.max(1, Math.round(cv.width * scale));
+    const bh = Math.max(1, Math.round(cv.height * scale));
+    if (!this._fieldBuffer) {
+      if (typeof document === 'undefined') return false;
+      this._fieldBuffer = document.createElement('canvas');
+    }
+    const buf = this._fieldBuffer;
+    if (buf.width !== bw || buf.height !== bh) {
+      buf.width = bw;
+      buf.height = bh;
+    }
+    const bctx = buf.getContext('2d');
+    // A lost buffer would stretch nothing over the plan; this draw paints at
+    // full resolution instead.
+    if (!bctx || (bctx.isContextLost && bctx.isContextLost())) return false;
+    bctx.setTransform(1, 0, 0, 1, 0, 0);
+    bctx.clearRect(0, 0, bw, bh);
+    bctx.setTransform(dpr * bw / cv.width, 0, 0, dpr * bh / cv.height, 0, 0);
+    bctx.globalCompositeOperation = blend;
+    for (const f of fills) this._fillFieldPolygon(bctx, f.em, f.poly, f.rgb, f.alpha, f.slot);
+    bctx.globalCompositeOperation = 'source-over';
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    ctx.drawImage(buf, 0, 0, cv.width, cv.height);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this._drawFieldWalls(ctx, rect);
+    return true;
+  }
+
+  /**
+   * _parseColorToRGB memoised per colour string, for the field's per-light,
+   * per-draw lookups. The objects are shared: read them, never write them.
+   */
+  _fieldRGB(color) {
+    const memo = this._fieldColors || (this._fieldColors = new Map());
+    let rgb = memo.get(color);
+    if (rgb === undefined) {
+      rgb = this._parseColorToRGB(color);
+      if (memo.size > 512) memo.clear();
+      memo.set(color, rgb);
+    }
+    return rgb;
+  }
+
+  /**
+   * Per solved polygon, computed once: its local bounding box, and its
+   * Path2D. Re-sending 76-237 vertices per light per draw through
+   * moveTo/lineTo was most of a draw's canvas calls, and the polygon behind
+   * them is cached anyway. Keyed weakly, so it goes when the polygon does,
+   * and the card's own: _dropFieldPolys lets go of the whole table.
+   */
+  _fieldPolyMeta(poly) {
+    const store = this._fieldPolyInfo || (this._fieldPolyInfo = new WeakMap());
+    let meta = store.get(poly);
+    if (!meta) {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (let i = 0; i < poly.length; i += 2) {
+        const x = poly[i], y = poly[i + 1];
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+      meta = { lb: [x0, y0, x1, y1], path: undefined };
+      store.set(poly, meta);
+    }
+    return meta;
+  }
+
+  /**
+   * One CanvasGradient per fill slot and context, reused until the colour,
+   * alpha or falloff changes. A gradient's geometry is read through the
+   * transform in force when it is FILLED, not when it is created (see
+   * _fillFieldPolygon), so one object serves every draw of its light; making
+   * it meant formatting and parsing a fresh rgba() string per stop per light
+   * per draw.
+   */
+  _fieldGradient(ctx, em, rgb, alpha, slot) {
+    if (!this._fieldGrads) this._fieldGrads = new WeakMap();
+    let slots = this._fieldGrads.get(ctx);
+    if (!slots) {
+      slots = new Map();
+      this._fieldGrads.set(ctx, slots);
+    }
+    const linear = !!em.linear;
+    const hit = slots.get(slot);
+    if (hit && hit.r === rgb.r && hit.g === rgb.g && hit.b === rgb.b && hit.alpha === alpha
+        && hit.linear === linear && hit.falloff === em.falloff && hit.stops === em.stops) {
+      return hit.grad;
+    }
+    const grad = linear ? ctx.createLinearGradient(0, 0, 0, 1) : ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+    for (const [pos, op] of this._fieldGradientStops(em.falloff, em.stops)) {
+      const a = Math.max(0, Math.min(1, op * alpha));
+      grad.addColorStop(Math.max(0, Math.min(1, pos)), `rgba(${rgb.r},${rgb.g},${rgb.b},${a.toFixed(4)})`);
+    }
+    if (slots.size > 1024) slots.clear();
+    slots.set(slot, { r: rgb.r, g: rgb.g, b: rgb.b, alpha, linear, falloff: em.falloff, stops: em.stops, grad });
+    return grad;
   }
 
   /**
    * Fill one visibility polygon with the light's gradient.
    *
    * Drawing happens under the light's own affine transform, so the polygon is
-   * filled in local coordinates and the gradient is created there too — which
+   * filled in local coordinates and the gradient is applied there too — which
    * is what makes an `oval` or a wide `cone` fall off elliptically instead of
    * circularly, for free, via the CTM.
    *
-   * Gradient radius is SQRT2 in local units to match the CSS
-   * `radial-gradient(... farthest-corner)` the DOM renderer resolves to.
+   * The gradient's radius is 1 local unit: it reaches the footprint's nominal
+   * edge. This used to say SQRT2 (CSS `farthest-corner`) and, for `semicone`,
+   * (50 + 40 sw)% x 70%, applied by scaling the context around
+   * createRadialGradient -- but a canvas gradient is read through the
+   * transform in force when it is FILLED, not when it is created (the canvas
+   * spec says so, and measured in Chrome: a gradient created under scale(2)
+   * fills at its unscaled radius), so those radii never reached a pixel.
+   * Every field the card has painted used radius 1, and creating it at 1
+   * directly paints the same pixels. Widening it now would visibly change
+   * every glow; it would not be a fix.
+   *
+   * The transform stays save/translate/rotate/scale: one precomputed
+   * setTransform is fewer calls but rounds the matrix differently, and moved
+   * up to 306 pixels by up to 6 levels on a ~60-light plan, turned.
    */
-  _fillFieldPolygon(ctx, em, poly, rgb, alpha) {
+  _fillFieldPolygon(ctx, em, poly, rgb, alpha, slot) {
     ctx.save();
     ctx.translate(em.x, em.y);
     ctx.rotate(em.rot);
     ctx.scale(em.sx, em.sy);
+    ctx.fillStyle = this._fieldGradient(ctx, em, rgb, alpha, slot);
 
-    const stops = this._fieldGradientStops(em.falloff, em.stops);
-    let grad;
-    if (em.linear) {
-      grad = ctx.createLinearGradient(0, 0, 0, 1);
+    const meta = this._fieldPolyMeta(poly);
+    if (meta.path === undefined) {
+      meta.path = null;
+      if (typeof Path2D === 'function') {
+        const path = new Path2D();
+        path.moveTo(poly[0], poly[1]);
+        for (let i = 2; i < poly.length; i += 2) path.lineTo(poly[i], poly[i + 1]);
+        path.closePath();
+        meta.path = path;
+      }
+    }
+    if (meta.path) {
+      ctx.fill(meta.path);
     } else {
-      // A canvas gradient captures the CTM at creation, so scaling only around
-      // the create call yields an ellipse with radii (gradRx, gradRy) while
-      // the polygon below is still filled in unscaled local coordinates.
-      const rx = em.gradRx || Math.SQRT2;
-      const ry = em.gradRy || Math.SQRT2;
-      ctx.save();
-      ctx.scale(rx, ry);
-      grad = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-      ctx.restore();
+      ctx.beginPath();
+      ctx.moveTo(poly[0], poly[1]);
+      for (let i = 2; i < poly.length; i += 2) ctx.lineTo(poly[i], poly[i + 1]);
+      ctx.closePath();
+      ctx.fill();
     }
-    for (const [pos, op] of stops) {
-      const a = Math.max(0, Math.min(1, op * alpha));
-      grad.addColorStop(Math.max(0, Math.min(1, pos)), `rgba(${rgb.r},${rgb.g},${rgb.b},${a.toFixed(4)})`);
-    }
-
-    ctx.beginPath();
-    ctx.moveTo(poly[0], poly[1]);
-    for (let i = 2; i < poly.length; i += 2) ctx.lineTo(poly[i], poly[i + 1]);
-    ctx.closePath();
-    ctx.fillStyle = grad;
-    ctx.fill();
     ctx.restore();
   }
 
-  /** Draw the wall geometry itself, so users can see what they placed. */
-  _drawFieldWalls(ctx, rect) {
+  /**
+   * Draw the wall geometry itself, so users can see what they placed.
+   * `resolved` is the stroke colour as the field's own context resolved it,
+   * for a canvas that is not the field (_paintFieldRegion's scratch).
+   */
+  _drawFieldWalls(ctx, rect, resolved) {
     const lf = this._config.light_field;
     const mode = lf.show_walls;
     const drawing = !!this._wallEditMode;
@@ -13975,6 +15360,7 @@ class SpatialLightColorCard extends HTMLElement {
     // including the rgba() forms these defaults use.
     ctx.strokeStyle = drawing ? 'rgba(120,190,255,0.95)' : 'rgba(160,170,185,0.5)';
     if (lf.wall_color) ctx.strokeStyle = lf.wall_color;
+    if (resolved) ctx.strokeStyle = resolved;
 
     // Solid walls and open doors are drawn separately: a door standing open
     // still needs to be visible as geometry, but must not look like something
@@ -14596,7 +15982,7 @@ class SpatialLightColorCard extends HTMLElement {
     this._config.positions[st.id] = this._snapPlanPoint(x, y, pt.rect, e.altKey);
     // Positions feed the field's emitter, so its caches are stale.
     this._fieldOccluders = null;
-    if (this._visPolyCache) this._visPolyCache.clear();
+    this._dropFieldPolys();
     this._requestWallEditorDraw();
     this._requestLightFieldDraw();
     this._syncWallInspector();
@@ -15378,7 +16764,7 @@ class SpatialLightColorCard extends HTMLElement {
     this._config.entities = [...this._config.entities, entity];
     // A new emitter, and both field caches are keyed on the lights that exist.
     this._fieldOccluders = null;
-    if (this._visPolyCache) this._visPolyCache.clear();
+    this._dropFieldPolys();
     this._lightStageSelected = entity;
     SpatialLightColorCard._lightEditorSelection = entity;
     // Paint first, report second. The editor answers this synchronously and
@@ -15405,7 +16791,7 @@ class SpatialLightColorCard extends HTMLElement {
     this._config.entities = this._config.entities.filter((e) => e !== entity);
     if (this._config.positions) delete this._config.positions[entity];
     this._fieldOccluders = null;
-    if (this._visPolyCache) this._visPolyCache.clear();
+    this._dropFieldPolys();
     this._lightStageSelected = null;
     SpatialLightColorCard._lightEditorSelection = null;
     this._syncWallInspector();
@@ -15769,10 +17155,23 @@ class SpatialLightColorCard extends HTMLElement {
   updateLights() {
     if (!this._hass) return;
     const lights = this.shadowRoot.querySelectorAll('.light');
+    const painted = this._markerPaint || (this._markerPaint = new WeakMap());
     lights.forEach(light => {
       const id = light.dataset.entity;
       const st = this._hass.states[id];
       if (!st) return;
+      // Everything below is a function of the state OBJECT, the selected flag
+      // and the config, and config changes re-render (fresh markers, so fresh
+      // WeakMap entries). HA state objects are immutable, so a marker whose
+      // pair is unchanged would only be written the values it already has.
+      // A state update now touches the one marker that changed and a tap the
+      // two whose flag flipped, instead of all of them (~0.13ms per marker at
+      // a 6x CPU throttle, ~7.7ms per pass on a ~60-light plan). Nothing else
+      // writes these classes, styles or attributes.
+      const selected = this._selectedLights.has(id);
+      const was = painted.get(light);
+      if (was && was.st === st && was.selected === selected) return;
+      painted.set(light, { st, selected });
 
       const [domain] = id.split('.');
       const isOn = st.state === 'on';
@@ -15878,7 +17277,6 @@ class SpatialLightColorCard extends HTMLElement {
       }
 
       // Ensure selected styling matches current selection set
-      const selected = this._selectedLights.has(id);
       light.classList.toggle('selected', selected);
       // aria-pressed encodes selection; without this sync it goes stale
       // after the first selection change (it was only set at render time).
@@ -15902,8 +17300,27 @@ class SpatialLightColorCard extends HTMLElement {
     }
     // Show/hide floating controls if used
     if (this._els.controlsFloating) {
-      this._els.controlsFloating.classList.toggle('visible', shouldShowControls);
+      const cf = this._els.controlsFloating;
+      const hiding = !shouldShowControls && cf.classList.contains('visible');
+      cf.classList.toggle('visible', shouldShowControls);
       this._syncSelectingClass();
+      // A panel that is fading out is still on screen, and the deselect that
+      // hides it can also resize it (the effect presets switch from the
+      // selection's pool to the whole plan's), so it stays FITTED until the
+      // fade is over: see the fit gate in _placeFloatingControls. The window
+      // is counted from the second frame after this task, not from here: the
+      // fade starts at the first style flush after it, which a slow device can
+      // push well past this call (a long deselect task, a long draw in that
+      // frame), and a window counted from here closed while the panel was
+      // still fading. Until that frame it stays open.
+      if (hiding) {
+        const ms = this._cfFadeMs(cf) + 34;
+        const stamp = this._cfFitStamp = (this._cfFitStamp || 0) + 1;
+        const restamp = () => { if (this._cfFitStamp === stamp) this._cfFitUntil = performance.now() + ms; };
+        this._cfFitUntil = Infinity;
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => requestAnimationFrame(restamp));
+        else restamp();
+      }
     }
     // Show/hide below controls if used
     if (this._els.controlsBelow) {
@@ -15915,7 +17332,8 @@ class SpatialLightColorCard extends HTMLElement {
     // changes the panel's height -- measuring first placed it against the
     // previous tick's size and left it a frame behind.
     this._placeFloatingControls();
-    this._refreshEntityIcons();
+    // Settled icons are not re-walked per update: see `_iconsSettled`.
+    if (!this._iconsSettled) this._refreshEntityIcons();
     this._updateCanvasElements();
     this._updateAllGlows();
     this._requestLightFieldDraw();
