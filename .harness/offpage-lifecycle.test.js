@@ -188,7 +188,9 @@ section('A5', () => {
 // every card on the dashboard and outlives all of them.
 const STATICS = ['CF_PLACEMENT:Object', 'GLOW_FALLOFFS:Array', 'GLOW_SHAPES:Array', 'IMAGE_RENDERING_MODES:Array',
   'LIGHT_FIELD_BLENDS:Array', 'LIGHT_FIELD_PLAN_BLENDS:Array', 'LIGHT_FIELD_QUALITIES:Array', 'RGB_COLOR_MODES:Set',
-  'ROTATIONS:Array', 'SELECTION_RGB:Array', 'WHITE_RGB:Array', '_imageSizeCache:Map'];
+  'ROTATIONS:Array', 'SELECTION_RGB:Array', 'WHITE_RGB:Array', '_imageSizeCache:Map',
+  // v1.59.0: the grouped-entities key table (short key -> legacy map), a constant like GLOW_SHAPES.
+  'ENTITY_SETTING_KEYS:Array'];
 const objStatics = () => Object.getOwnPropertyNames(Card)
   .filter((n) => n !== 'prototype' && Card[n] && typeof Card[n] === 'object')
   .filter((n) => n !== '_wallEditorSelection')            // the wall editor's carried selection, not a cache

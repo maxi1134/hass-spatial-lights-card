@@ -3,6 +3,7 @@
 <style>body{margin:0;background:#111;color:#ddd;font:12px system-ui}#host{width:700px}#ed{width:520px}</style>
 </head><body><div id="host"></div><div id="ed"></div>
 <script>
+const flatCfg=(c)=>{const C=customElements.get('spatial-light-color-card');return (c&&C&&C.unpackEntities)?C.unpackEntities(c):c;}; // v1.59.0: the editor saves the grouped entities form
 class HaIcon extends HTMLElement{}customElements.define('ha-icon',HaIcon);
 class HaCard extends HTMLElement{}customElements.define('ha-card',HaCard);
 class HaSwitch extends HTMLElement{get checked(){return !!this._c}set checked(v){this._c=!!v}}
@@ -215,7 +216,7 @@ window.editor=async function(){
   const inputs=[...ed.shadowRoot.querySelectorAll('.entity-overrides input[data-key="lumens"]')];
   const restored=inputs.map(i=>[i.dataset.entity, i.value, i.placeholder]);
   let fired=null;
-  ed.addEventListener('config-changed',(e)=>{fired=e.detail.config;});
+  ed.addEventListener('config-changed',(e)=>{fired=flatCfg(e.detail.config);});
   const t=inputs.find(i=>i.dataset.entity==='light.y');
   if(t){ t.value='2500'; t.dispatchEvent(new Event('input',{bubbles:true})); }
   await tick(600);

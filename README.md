@@ -27,6 +27,12 @@ light emits, and `glow.blur` and `glow.edge_softness` are accepted but do nothin
 If you are coming from the original card, read
 [Coming from the original card's glow](#coming-from-the-original-cards-glow).
 
+**And one addition: per-light settings.** The per-light maps (`positions`,
+`size_overrides` and the rest) still work here, but a light's settings can also sit
+under the light itself in `entities:`, and this fork's visual editor saves them that
+way. The upstream card cannot read that form, so keep a copy of your YAML if you might
+go back. See [Per-light settings, in one place](#per-light-settings-in-one-place).
+
 I have 130-odd Zigbee devices and a good chunk of them are lights. The original
 card solved the hard half of the problem: it put them on a floor plan, so you
 grab a room by dragging a box round it instead of scrolling a list of names.
@@ -65,6 +71,7 @@ it, and an open door lets it through.
 | **[Max lumens](#max-lumens)** | Tell the card what a bulb actually puts out and the light on the plan matches. |
 | **[Not affected by group selection](#not-affected-by-group-selection)** | Mark the UV projectors so a drag-select never sweeps them up. |
 | **[Uncropped plans](#uncropped-plans)** | The canvas adopts your plan's own aspect ratio, so nothing is cropped, stretched or letterboxed at any card width. |
+| **[Per-light settings in one place](#per-light-settings-in-one-place)** | Everything about a light sits under that light in `entities:`, instead of in eleven separate maps at the top of the YAML. |
 
 Plus a few smaller ones: plan-relative (`%`) glow sizes so a plan looks the same
 at every card width, a configurable control-bar height, per-light
@@ -104,7 +111,9 @@ Voila! The card now shows up in your card picker.
 > same path &mdash; `/config/www/community/hass-spatial-lights-card/` &mdash; behind the same
 > dashboard resource URL, and whichever updated last wins. Your dashboard YAML
 > needs no changes either way: the card type is `custom:spatial-light-color-card`
-> in both.
+> in both. The one thing that does not travel back is a card saved in this fork's
+> visual editor: it writes [per-light settings](#per-light-settings-in-one-place) in
+> a form the upstream card cannot read.
 
 ---
 
@@ -157,7 +166,8 @@ and any walls you have configured block it.
 A light is drawn when it is on and projection is on for it. Three settings decide
 that, and the most specific one you have set wins:
 
-1. **That light:** `enabled` in its `glow_overrides` entry. The editor's
+1. **That light:** `enabled` in its own `glow` settings, under its entry in
+   `entities:` (or in `glow_overrides`, the old way). The editor's
    [Disable glow](#disable-glow-per-light) writes `false` there.
 2. **The whole card:** `glow.enabled`, which is what the editor's **Project light
    onto the plan** switch writes.
@@ -219,8 +229,8 @@ The field reads your emission settings once the card-level `glow` block has any
 key besides `enabled`; whatever you leave out takes the `glow` defaults (a 60 &times;
 80 px cone pointing down). With nothing but `enabled` there &mdash; or no `glow`
 block at all &mdash; every light gets a round pool of `light_field.radius` instead,
-and the `shape`, sizes and `intensity` in `glow_overrides` are not read either (a
-per-light `color` still is). Give the card-level block any emission key and the
+and the `shape`, sizes and `intensity` in a light's own `glow` settings are not read
+either (a per-light `color` there still is). Give the card-level block any emission key and the
 overrides' shapes, sizes and intensity start to count. In the editor you do not have
 to think about it: changing a light's own Shape, Direction or Intensity writes the
 pool into the card-level block first, so the change shows up straight away.
@@ -296,8 +306,8 @@ change, and the same lights light up, but it looks different:
   (19% of the plan's width by default) instead of the small default cone. Add any
   emission key, `shape: cone` for instance, to get the cone back.
 - **Per-light shapes need a card-level emission key.** With a bare
-  `glow: {enabled: true}`, the `shape`, sizes and `intensity` in `glow_overrides`
-  are not read (see [above](#light-diffusion-light_field)).
+  `glow: {enabled: true}`, the `shape`, sizes and `intensity` in a light's own
+  `glow` settings are not read (see [above](#light-diffusion-light_field)).
 - **No fade.** A light that switches on or off appears or goes at once instead of
   fading over 400 ms.
 - **Selection dims in proportion.** While something is selected, every other light
@@ -433,14 +443,19 @@ that one light never projects, whatever the card is set to; leave it off and it
 follows the card's **Light Projection** setting like everything else.
 
 ```yaml
-glow_overrides:
-  light.floor_lamp:
-    enabled: false
+entities:
+  - entity: light.floor_lamp
+    glow:
+      enabled: false
 ```
+
+That `glow:` sits under the light, so it is that light's override, not the card's
+`glow` block (the old way, it went in `glow_overrides`; see
+[Per-light settings](#per-light-settings-in-one-place)).
 
 It never writes `enabled: true`, so it cannot pin a light on while projection is
 off card-wide. If you *do* want one light lit while the rest of the card is dark,
-that is still available in YAML &mdash; `enabled: true` on that entity's override. It
+that is still available in YAML &mdash; `enabled: true` in that light's own `glow`. It
 just is not something a single checkbox can say without lying about the other two
 states.
 
@@ -555,8 +570,8 @@ try your floor plan the other way round without re-placing a single thing. Light
 zones, walls, the plan image and the direction each light throws its light all
 turn together.
 
-It is a **view** setting, not a rewrite. Everything you placed &mdash; `positions`,
-`canvas_elements`, `glow_walls`, `aspect_ratio` &mdash; stays exactly as you authored it,
+It is a **view** setting, not a rewrite. Everything you placed &mdash; each light's
+`position`, `canvas_elements`, `glow_walls`, `aspect_ratio` &mdash; stays exactly as you authored it,
 and the card applies the turn when it paints. Going back to 0&deg; restores your layout
 precisely, and no arithmetic slip can scramble work you placed by hand.
 
@@ -977,9 +992,11 @@ Naming it explicitly always wins too. Set it as `default_entity`, or list it in 
 effect preset's own lights, and it gets targeted normally.
 
 ```yaml
-group_exempt_overrides:
-  light.uv_living: true
-  light.uv_bedroom: true
+entities:
+  - entity: light.uv_living
+    group_exempt: true
+  - entity: light.uv_bedroom
+    group_exempt: true
 ```
 
 ### Long-press builds a group, on touch
@@ -1025,9 +1042,11 @@ dimmed 3000 lm bulb still outshines a dimmed 800 lm one. It also applies with
 its current level.
 
 ```yaml
-lumens_overrides:
-  light.kitchen_ceiling: 1600
-  light.bedside_lamp: 450
+entities:
+  - entity: light.ceiling
+    lumens: 1600
+  - entity: light.bedside_lamp
+    lumens: 450
 ```
 
 ### Uncropped plans
@@ -1071,6 +1090,120 @@ there is no plan image, or the image fails to load.
 
 ---
 
+## Per-light settings, in one place
+
+My cards had grown a block per setting. Everything the card knew about one light was
+spread across the top level of the YAML, one map per setting, each keyed by the
+light's id. A light with a position, a turned icon, its own glow, its own colours and a
+lumens figure turned up in six different places, and none of them was next to the
+light. To find out what one lamp was set to, I had to read the whole card.
+
+So a light can now carry its settings under its own entry in `entities:`, the way
+Home Assistant's entities card does it:
+
+```yaml
+entities:
+  - entity: light.hall
+    position: {x: 40, y: 20}
+    icon_rotation: 180
+    glow:
+      shape: bar
+      enabled: true
+      intensity: 0.3
+    color:
+      state_on: '#0000FF'
+      state_off: '#000099'
+    lumens: 2850
+  - light.kitchen        # a light with no settings stays a plain id
+```
+
+That is exactly the same card as this one, written the old way:
+
+```yaml
+entities:
+  - light.hall
+  - light.kitchen
+positions:
+  light.hall: {x: 40, y: 20}
+icon_rotation_overrides:
+  light.hall: 180
+glow_overrides:
+  light.hall:
+    shape: bar
+    enabled: true
+    intensity: 0.3
+color_overrides:
+  light.hall:
+    state_on: '#0000FF'
+    state_off: '#000099'
+lumens_overrides:
+  light.hall: 2850
+```
+
+Each key under a light holds exactly what the old map held for that light, so no value
+changes shape. The editor writes them in the order of this table:
+
+| Under the light | The old top-level map | What it holds |
+|---|---|---|
+| `position` | `positions` | `{x, y}`, in percent of the plan |
+| `size` | `size_overrides` | Marker size in px |
+| `label` | `label_overrides` | The name shown on the plan |
+| `icon_only` | `icon_only_overrides` | `true` to show just the icon |
+| `icon_rotation` | `icon_rotation_overrides` | Icon rotation in degrees |
+| `icon_mirror` | `icon_mirror_overrides` | `none`, `horizontal`, `vertical` or `both` |
+| `glow` | `glow_overrides` | This light's own glow settings (`enabled`, `shape`, `intensity`, ...) |
+| `color` | `color_overrides` | A colour for when it is on, or `{state_on, state_off}` |
+| `lumens` | `lumens_overrides` | Maximum output in lumens &mdash; see [Max lumens](#max-lumens) |
+| `group_exempt` | `group_exempt_overrides` | `true` keeps it out of group selection &mdash; see [that section](#not-affected-by-group-selection) |
+| `style` | `style_overrides` | CSS for this light's marker (**Custom CSS** in the editor) |
+
+A few things worth knowing:
+
+- **The old maps keep working.** A card written the old way renders exactly as it did,
+  and you can mix the two: some lights with their settings under them, others still in
+  the maps.
+- **The light's own entry wins.** If a light has the same setting in both places, the
+  one under the light is used. A key you leave empty (`label:` with nothing after it)
+  still counts, so it hides what the old map says for that light. The editor's next
+  save drops the old map's value for that light, since it was doing nothing.
+- **A light's `glow` is not the card's `glow`.** The top-level `glow:` block still says
+  what every light emits. The `glow:` under a light is that light's override, what
+  `glow_overrides` used to hold.
+- **`name:` and `icon:` do nothing here.** The entities card uses them; this card does
+  not, so use `label` for the name. The card ignores keys it does not know, and the
+  editor keeps them when it saves.
+- **Every entry needs `entity:`.** An entry without it (`entity_id:` by mistake, say)
+  names no light, so nothing shows up on the plan for it. The editor still keeps it
+  when it saves, moved to the end of the list, so you can find it and fix the key.
+
+### The visual editor saves this form
+
+The card editor now always writes per-light settings under the lights. Change anything
+in the visual editor and save, and the card's YAML is rewritten in the grouped form:
+each light's settings move under its entry, and map blocks left empty, like
+`size_overrides: {}`, disappear. Nothing is dropped. A setting for a light that is not
+in `entities:` (left behind when a light was removed by hand, say) stays in its old
+map, and if a card lists the same light twice, its settings go on the first one. An
+entry with no `entity:` is kept too, at the end of the list. Saving a second time
+changes nothing more.
+
+Opening the editor and cancelling leaves your YAML alone, and YAML you type yourself,
+in either form, is saved exactly as you typed it.
+
+> **Keep a copy of your YAML if you might roll back.** v1.58.0 and older, and the
+> upstream card, cannot read the grouped form. On v1.58.0 a light written as
+> `entity: ...` simply disappears from the plan, settings and all. Before your first
+> save in the visual editor, open the card, choose **Show code editor** and copy what
+> is there.
+>
+> **Reload every device first.** The dashboard's config is shared, but each browser
+> keeps its own copy of the card. Before that first save, reload every device that
+> shows this dashboard, wall tablets included, and check that the browser console says
+> `v1.59.0 (fork-maxi1134)`. A device still running the old file loses the grouped
+> lights until it reloads.
+
+---
+
 ## Options this fork adds
 
 Everything else is upstream's and
@@ -1082,8 +1215,8 @@ Everything else is upstream's and
 | `plan_rotation` | number | `0` | Quarter turn of the whole layout: `0`, `90`, `180` or `270`, clockwise. A view setting &mdash; your coordinates are never rewritten. See [Rotating the Plan](#rotating-the-plan). |
 | `color_bar_height` | number | `34` | Thickness of the four control bars, in px &mdash; the height of the three horizontal ones and the width of the brightness bar. Clamped to 12&ndash;120. |
 | `script_buttons` | list | `[]` | Buttons in the controls that run a script, scene or service against the selection. See [Script buttons](#script-buttons). |
-| `group_exempt_overrides` | map | `{}` | Per-entity `true` to mark a light **not affected by group selection**. See [that section](#not-affected-by-group-selection). |
-| `lumens_overrides` | map | `{}` | Per-entity maximum output in lumens (default `800`). A brighter bulb throws a stronger and slightly wider pool of light on the plan. See [Max lumens](#max-lumens). |
+| `group_exempt` (per light) | bool | `false` | Under a light's entry in `entities:`, `true` marks it **not affected by group selection**. The old way: the `group_exempt_overrides` map. See [that section](#not-affected-by-group-selection). |
+| `lumens` (per light) | number | `800` | Under a light's entry in `entities:`, its maximum output in lumens. A brighter bulb throws a stronger and slightly wider pool of light on the plan. The old way: the `lumens_overrides` map. See [Max lumens](#max-lumens). |
 | `selection_mode` | string | `"box"` | How a drag on empty canvas selects: `box` is the rubber-band rectangle, `lasso` draws a freehand outline. See [Lasso](#lasso-draw-any-shape-you-like). |
 | `selection_color` | list/string | `null` | Colour of the selection band, as `[r, g, b]` (a `"#rrggbb"` or `"rgb(r,g,b)"` string works too). Applies to both shapes. |
 | `selection_swap_hold` | number | `0` | Hold still this many milliseconds on empty canvas before dragging, and that one drag uses the *other* shape. `0` disables it; anything else is clamped to 150&ndash;5000. |
@@ -1099,7 +1232,8 @@ And these extend or change options the original card already had:
 | `glow` | drawn by the light field, not one element per light; `enabled` turns projection on for the whole card; `blur` and `edge_softness` are accepted and ignored (since v1.58.0) &mdash; see [Coming from the original card's glow](#coming-from-the-original-cards-glow) |
 | `glow.width` / `glow.length` | accept a `'NN%'` percentage of the canvas, not just pixels &mdash; see [Sizes](#sizes-percent-not-pixels) |
 | `glow_walls` | the `points` polyline form, and `entity` / `blocks_when` for [doors](#doors--walls-that-open) |
-| `glow_overrides` | **Disable glow** as a per-light opt-out &mdash; see [that section](#disable-glow-per-light) |
+| `entities` | an entry can also be `{entity: ..., ...}` carrying that light's own settings, instead of eleven top-level maps &mdash; see [Per-light settings](#per-light-settings-in-one-place) |
+| a light's own `glow` (`glow_overrides`) | **Disable glow** as a per-light opt-out &mdash; see [that section](#disable-glow-per-light) |
 
 ---
 

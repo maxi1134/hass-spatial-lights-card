@@ -7,11 +7,201 @@
 > ℹ️ Anchors below are **function/identifier names** rather than line numbers — line numbers drift constantly. Use `grep -n` to jump to a name (e.g. `grep -n '_renderAll' hass-spatial-lights-card.js`).
 
 **Key concepts:**
-- `setConfig(config)` — Lovelace contract; normalizes config and re-renders if `hass` is set.
+- `setConfig(config)` — Lovelace contract; first folds per-light settings written under `entities:` back into the legacy per-entity maps (`unpackEntities`, §0), then normalizes config and re-renders if `hass` is set.
+- The EDITOR's model (`SpatialLightColorCardEditor`'s `this._config`) is always the flat, legacy shape: its `setConfig` unpacks on the way in and `_fireConfigChanged` packs on the way out (§0). Every other line of both classes, and every map name in the rest of this file, is the legacy shape.
 - `set hass(hass)` — Lovelace contract; diffs `prev.states` vs `next.states` over `_watchedEntityIds()` (the lights, canvas-element entities, the adaptive-lighting switch and the wall door sensors) in `_isRelevantHassChange`, and runs `updateLights()` only when something relevant changed. A hass object with the SAME `states` object (HA also replaces hass for themes, the user, panels and the registries) is irrelevant without a lookup. The id list is memoized on the identities of `_config`, `entities`, `canvas_elements`, `glow_walls` and the switch id; the card replaces those arrays whenever it edits them, so a new path that edits one IN PLACE must clear `this._watched`. An irrelevant change re-checks the `ha-icon`s only while `_iconsSettled` is false (§3). First call goes through `_renderAll()`. Every later call is HELD while the card is DETACHED (`_holdHassWhileUnseen`, its first statement): `_hass` still becomes the newest object, `prev` for the next applied update is the last hass the DOM showed (`_hassShown`), and exactly one catch-up runs on reconnect or at HA's next assignment (§8f). A card in a hidden tab is NOT held.
 - **Never enumerate `hass.states` in the card** (`Object.keys/values/entries`, `for…in`; the editor may). Kiosk Assistant's "Filter dashboard updates" treats a card that does as reading every entity and stops filtering the whole view, so a wall tablet then processes every state change in the house. Walk `hass.entities` (the display registry) and look ids up in `hass.states` instead, as `_loadZigbeeGroups` and `findAdaptiveSwitches` do.
 - `_renderAll()` — destructive: writes the whole `shadowRoot.innerHTML`, caches element refs, calls `_attachEventListeners()`. Calls `_cancelActiveInteractions()` first so an in-flight gesture commits its pending value before the DOM is wiped.
 - `updateLights()` — non-destructive: walks each `.light` and re-applies classes / styles (color, on/off, selected, unavailable) to the markers whose state OBJECT or selected flag changed since they were last painted (`_markerPaint`, see §3). Every other marker already shows exactly that. Drives `_updateControlValues`, `_refreshColorPresets`, `_requestLightFieldDraw` (the light field, §8), `_repositionLabels`.
+
+---
+
+## 0. Config shape: per-light settings under `entities:`
+
+**Two forms, one model.** Since v1.59.0 a light's settings can sit under its own `entities:` entry
+(Home Assistant's entities-card convention) instead of in eleven top-level maps keyed by its id:
+
+```yaml
+entities:                              entities:
+  - light.kitchen                        - light.kitchen
+  - entity: light.hall                   - light.hall
+    position: {x: 40, y: 20}           positions:
+    icon_rotation: 180                   light.hall: {x: 40, y: 20}
+    lumens: 2850                       icon_rotation_overrides:
+                                         light.hall: 180
+                                       lumens_overrides:
+                                         light.hall: 2850
+```
+
+The CARD reads both forms, forever, and mixes of them. The EDITOR always saves the grouped one, so
+a card written the old way is converted the first time its YAML is saved after a change in the
+visual editor. Neither class's internals know the grouped form exists: it lives entirely in two
+pure statics on `SpatialLightColorCard`, and everything else sees a legacy config.
+
+**The mapping is `SpatialLightColorCard.ENTITY_SETTING_KEYS`**, `[short key, legacy map]` pairs, in
+the order the editor writes the keys:
+
+| short key | legacy map | | short key | legacy map |
+|---|---|---|---|---|
+| `position` | `positions` | | `glow` | `glow_overrides` |
+| `size` | `size_overrides` | | `color` | `color_overrides` |
+| `label` | `label_overrides` | | `lumens` | `lumens_overrides` |
+| `icon_only` | `icon_only_overrides` | | `group_exempt` | `group_exempt_overrides` |
+| `icon_rotation` | `icon_rotation_overrides` | | `style` | `style_overrides` |
+| `icon_mirror` | `icon_mirror_overrides` | | | |
+
+The value under a short key is exactly what the legacy map holds for that id, VERBATIM. The statics
+move values and never interpret them (a `size: '40'` stays a string); the normalizers in setConfig
+run afterwards, as they always did. That is what keeps the two forms losslessly convertible. These
+eleven are every per-entity map setConfig reads; ids also appear in `default_entity`,
+`effect_presets[].lights`, `glow_walls[].entity`, `canvas_elements[].entity` and
+`adaptive_lighting.switch`, but those are lists or single ids, not maps keyed by id, and stay where
+they are.
+
+**The seam: `unpackEntities(config, extras = null, unnamed = null)` and `packEntities(config, extras =
+null, unnamed = null)`.** Both return a NEW config and never write their arguments (HA deep-freezes
+the config, §8c-i). Three call sites, and only three:
+
+- **Card `setConfig`, first statement.** `config = SpatialLightColorCard.unpackEntities(config)`
+  runs before the entities check, so the normalizers, `_config`, the memo keys (`_watched`,
+  `_projectsMemo`), `_wallGeomVersion` and `_floatingPosKey` (which hashes the entity list) all see
+  exactly what the same config written the old way gives. A legacy config passes through
+  unchanged except that an empty map is left out (rule 7 below), which setConfig reads as absent
+  anyway, so its `_config` is deep-equal to v1.58.0's; maps unpack did not touch even keep their
+  reference.
+- **Editor `setConfig`, first statement, BEFORE the `_configFromEditor` early return.**
+  `this._config = JSON.parse(JSON.stringify(SpatialLightColorCard.unpackEntities(config, extras, unnamed)))`
+  on both paths. The echo path is the one that matters: HA hands the editor back exactly what
+  `_fireConfigChanged` emitted, which is now the GROUPED form, and every writer in the editor
+  addresses the legacy maps (`this._config.positions[id] = ...`, `ENTITY_KEYED_OVERRIDES`,
+  `_pruneEntityKeys`). Keep the raw config there and they write into maps that no longer hold the
+  light. **The editor's `this._config` is always flat; never assign an incoming config to it
+  without unpacking.**
+- **Editor `_fireConfigChanged`, after its existing clone, flag strip and `effect_presets`
+  cleanup**: `const config = SpatialLightColorCard.packEntities(flat, this._entityExtras,
+  this._unnamedEntries)` is what is dispatched. It is the file's only `new CustomEvent('config-changed'`; a new emit path must go
+  through it, or it saves the flat form (and the next save converts it anyway). No field writer
+  in the editor changed for this feature, and none needs to know the grouped form exists.
+
+**Unpack rules** (`unpackEntities`):
+
+1. `entities` becomes the plain id list, order and duplicates exactly as written: each occurrence
+   is a marker, and dropping one would change the pixels.
+2. Each short key on an entry lands in its legacy map under the entry's id. **The entry wins** over
+   the same id in a top-level map; other ids in that map survive. Entries are applied in list
+   order, so with a repeated id the LATER entry wins a key both set.
+3. `null` is a value (YAML `label:` with nothing after it), is moved, and wins. `undefined` counts
+   as absent.
+4. Only plain objects are unpacked. A bare id, and whatever junk v1.58.0 accepted in `entities`
+   (null, numbers, `''`, arrays), passes through exactly as it was, so a legacy config's
+   `entities` comes out as it went in.
+5. An object with no usable `entity` (`_isEntityId`: a non-blank string) names no light, so it is
+   left out of `entities` and none of its keys is merged: the card draws nothing for it, the way an
+   invalid string id renders nothing. When the caller passes `unnamed` (an array), the entry is
+   pushed onto it whole, in list order. The editor does, because such an entry is still the
+   user's YAML: a typo (`entitiy:`, `entity_id:`) carrying every setting of a light, an HA
+   `{type: divider}` row. The first build of this feature dropped them in the editor as well, so
+   the first save deleted the entry and every setting under it, where v1.58.0's editor had kept
+   them verbatim (review finding).
+6. Unknown keys on an entry are not the card's business and are ignored. When the caller passes
+   `extras` they are collected into it as `{id: {key: value}}` (later entry wins, as in rule 2).
+7. A legacy map that is an empty object with nothing merged into it is LEFT OUT. setConfig reads an
+   absent map and `{}` identically, and pack never writes one, so this is what keeps the round trip
+   strict (below). A top-level value that is not an object is replaced by the merged entries when
+   there are any (setConfig ignored it anyway) and left as it is otherwise.
+
+**Pack rules** (`packEntities`, what the editor saves):
+
+1. Each id in `entities` with settings becomes `{entity, ...}`, keys in `ENTITY_SETTING_KEYS` order
+   whatever order the maps were in, then that id's extras. An id with none stays a bare string.
+2. **Duplicates: the settings ride the FIRST occurrence; later ones stay bare.** Never dedupe --
+   real cards do list an id twice, and every occurrence is a marker.
+3. **Orphans stay top-level.** A map key that is not an id in `entities` stays in its legacy map
+   unchanged: a light removed by hand, or a key that names no light at all (a canvas element's id in
+   `style_overrides`, say; canvas elements carry their own `position` and `style`, and the card only
+   reads these maps by entity id). Pack does not need to know which: whatever is not a listed id
+   stays where it was. Nothing is ever dropped.
+4. **Every empty legacy map is omitted**, not only the ones pack emptied. Otherwise clearing a
+   light's last label in the editor would leave `label_overrides: {}` at the top of a grouped
+   config. (A cleared value INSIDE an entry is not cleaned: the editor's old habit of leaving
+   `glow: {}` after clearing a glow field now shows on the light's entry instead of in
+   `glow_overrides`.)
+5. A legacy map that is not an object is left as it is. A blank or non-string id is never grouped,
+   since unpack would drop the entry.
+6. Extras are deep-cloned, go after the known keys, and can neither rename the entry (`entity`) nor
+   shadow a known short key; `undefined` ones are skipped.
+7. `unnamed`, when given, is appended VERBATIM (deep-cloned) at the END of `entities`. The card
+   skips those entries again, so no marker moves, and the round trip is stable: the next unpack
+   collects them in the same order. Their position relative to the lights is not kept; it cannot
+   be, since the flat list the editor's writers reorder, add to and remove from has no slot for
+   an entry that names no light.
+
+**Invariants**, all strict: `unpack(pack(unpack(X)))` deep-equals `unpack(X)` for every config X,
+and `pack(unpack(G, ex), ex)` deep-equals G, entry key order and extras included, for every G the
+editor itself produced. The one difference that is not observable: for a packed config, orphan
+keys come first inside the merged maps, so `_config`'s map key ORDER can differ from the legacy
+form's. Render order comes from `entities`, and nothing but the normalizers iterates those maps.
+
+**Unknown keys survive the editor: `_entityExtras`.** A flat model has nowhere to keep `name:` or
+`icon:` on an entry (keys the entities card uses and this card ignores), so the editor keeps them
+beside it, `{id: {key: value}}`, rebuilt by `setConfig` on both paths and handed to pack. They are
+per-entity state like the override maps: `_pruneEntityKeys` deletes a removed light's extras, and
+`_entityStateSnapshot` / `_applyEntityStateSnapshot` carry them, so undo and Cancel bring them back.
+
+**Entries that name no light survive it too: `_unnamedEntries`.** The array unpack's `unnamed`
+collected, rebuilt by `setConfig` on both paths and handed to pack. Nothing in the editor reads or
+writes it, and no snapshot needs it: no editor action can change those entries, and every echo
+re-collects them from what was just emitted.
+
+**A NEW per-entity map goes into `ENTITY_SETTING_KEYS`**, which both statics read, as well as into
+setConfig and `SpatialLightColorCardEditor.ENTITY_KEYED_OVERRIDES` (§8c-i). Left out of the table,
+nothing fails loudly: pack leaves the new map at the top level of every saved card while the other
+eleven move under the lights, and a short key for it written under a light is an unknown key -- the
+card ignores it, and the editor re-emits it as an extra next to the top-level value its own field
+writes, so the YAML ends up holding two values for one setting and only the top-level one does
+anything. `.harness/entities-grouped.test.js` catches it if the map is named like the others: S3
+fails when the table and `ENTITY_KEYED_OVERRIDES` disagree, and S4 fails when setConfig reads a
+`positions` or `*_overrides` map the test's own SHORT/LEGACY lists do not have (update those too).
+A per-entity map with any other name is invisible to S4.
+
+**What else changed with it.** `getStubConfig` no longer emits `positions: {}` or the six empty
+`*_overrides` maps it used to (a card saved straight from the picker would otherwise keep seven
+empty blocks the editor never writes; it normalizes exactly as before). The forced-on glow hint in
+the editor says `enabled: true in its glow settings` rather than naming `glow_overrides`, so it
+reads right in both forms. `_generateYAML`, the card's old YAML export, still writes the legacy
+shape from the normalized `_config`; nothing can open that window, and if it is ever revived its
+output should go through `packEntities`. It still RUNS on every full render (`_renderAll` fills the
+hidden modal), so a throw in it is a card that never draws: its `color_overrides` loop read
+`val.state_on` off a null value, and YAML `color:` with nothing after it -- easy to type on a grouped
+entry, and possible in the old map since forever -- stopped the card loading on v1.58.0 and G1 alike.
+The loop now skips a null or undefined value, as every other colour reader already did
+(`_resolveEntityColor`, `_explicitOffColor`, the editor's fields), so a null colour draws exactly what
+no colour draws (measured in Chrome: same field hash, markers and labels, 0 errors).
+
+**Rollback is one-way.** v1.58.0's setConfig accepts a grouped config, but it can throw an uncaught
+TypeError (`entity.split is not a function`, `_isSelectableEntity`: `_roomLights` on a `room_tap`
+card at load, or a band / Select all on any card), and its markup only
+renders ids that are in `hass.states`, so every light written as `{entity: ...}` drops off the plan,
+and its settings, which the editor's save moved out of the legacy maps, are not read. Measured: a
+card whose entries are all objects shows 0 markers, one with three bare duplicates shows only those
+three, and `positions` gains a single key `'[object Object]'`. The same holds for a v1.58.0 build
+still CACHED on another device (a wall tablet, a second browser): the Lovelace config is shared, the
+JS is per client, so the first visual-editor save from a v1.59.0 browser breaks every client that has
+not reloaded yet. The release notes therefore ask for a reload of every device before that first
+save. A two-step rollout (read both forms in one release, flip the editor in the next) would avoid
+it and was not chosen: the owner locked "the editor always saves the grouped form" for v1.59.0.
+
+`.harness/entities-grouped.test.js [card.js] [baseline.js]` pins all of it on the shipped file
+(synthetic ids only): the mapping against setConfig and the editor (S1-S5), unpack (U1-U12, U12
+the `unnamed` collector), pack (P1-P7, P7 writing `unnamed` back), the round trips over a corpus
+plus 550 seeded fuzz configs (R1-R4, R4 losing no unnamed entry), the card's `_config`, wall hash
+and panel key for legacy, grouped and mixed forms, the null-colour guard in `_generateYAML` (C7),
+and with a v1.58.0 baseline every legacy config against the baseline's (C1-C7), and the editor's
+two setConfig paths, the conversion on first save, the echo, the writers, extras,
+prune/undo/Cancel, and that an entry naming no light rides every save (E1-E9). Harness pages that read
+a per-entity map or `entities` off the editor's emitted config (`config-changed`'s `detail.config`)
+must read it through `unpackEntities`, which changes nothing a legacy reader needs, or they read
+maps the grouped form no longer has.
 
 ---
 
@@ -477,7 +667,8 @@ and the canvas still selects afterwards), `thinning`, `basic` and `drawnMatchesT
 predicate against hand-built polygons, including a two-point degenerate and a concave notch).
 
 **Not affected by group selection.** `group_exempt_overrides` is a per-entity map (`{entity: true}`,
-the same shape as `icon_only_overrides`) marking lights that must never be caught by a selection they
+the same shape as `icon_only_overrides`; in YAML usually `group_exempt: true` on the light's own
+`entities:` entry, which setConfig unpacks into the map, §0) marking lights that must never be caught by a selection they
 were not individually asked to join. It exists for fixtures that share a plan with ordinary lights but
 should not share their commands -- the reported case was UV projectors, two or three per room.
 
@@ -2042,7 +2233,8 @@ the ratio -- which is also why it was the existing workaround.
 ## 8j. Max lumens
 
 `lumens_overrides` is a per-entity map (entity -> number) saying what a bulb puts out at full
-brightness. `LUMENS_DEFAULT` is 800 -- the figure on the side of a standard smart bulb -- and every
+brightness (written `lumens: <number>` on the light's own `entities:` entry in the grouped form,
+which setConfig unpacks into the map, §0). `LUMENS_DEFAULT` is 800 -- the figure on the side of a standard smart bulb -- and every
 scale is a RATIO to it, so a card that never sets one renders byte-identically to before the feature
 existed. Verified: absent, 800, 0, a negative and a non-number all paint the same 5076300 energy.
 There is deliberately no upper clamp; the only validation is finite-and-positive, and a rejected value
@@ -2461,7 +2653,11 @@ Entities list used to be the only one that knew, as eleven hand-written `delete`
 lines -- two of those maps were added this year, and a third added later would
 have been remembered at one site and forgotten at the other two. Verified: the
 list's own Remove still prunes label, colour and lumens overrides, and so does the
-modal's.
+modal's. Since v1.59.0 the card's `ENTITY_SETTING_KEYS` (§0) names the same eleven
+maps for unpack and pack, in write order; `entities-grouped.test.js` S3 fails if
+the two lists disagree, so a new map goes into both. `_pruneEntityKeys` and the
+entity snapshot (`_entityStateSnapshot` / `_applyEntityStateSnapshot`) also carry
+the light's unknown entry keys (`_entityExtras`, §0).
 
 **Cancel had to learn the entity list, or it was not a cancel.** The snapshot held
 `positions`, `canvas_elements` and `glow_walls` -- so a light added or deleted in
@@ -2482,7 +2678,8 @@ label and colour overrides.
 
 **The Entities list behind the modal is re-rendered explicitly**, because nothing
 else will: `_fireConfigChanged` sets `_configFromEditor`, so HA's round trip
-through `setConfig` returns early by design. Verified the new light appears as a
+through `setConfig` returns early by design (after unpacking the grouped config it
+emitted back into the flat model, §0). Verified the new light appears as a
 list row while the modal is still open.
 
 **Report last, paint first.** `_addLightToPlan` and `_removeLightFromPlan` update
@@ -2502,8 +2699,9 @@ single line that handed the caller's own object straight through. Nothing in the
 card had ever written to it in its whole life, so the sharing was invisible until
 this feature. Audited the rest afterwards: every other in-place write to a
 `_config` collection is in the EDITOR class, whose `_config` is a
-`JSON.parse(JSON.stringify(config))` deep clone, so the card had no other
-exposure.
+`JSON.parse(JSON.stringify(...))` deep clone (of the unpacked config since
+v1.59.0, §0), so the card had no other exposure. `unpackEntities` itself
+builds a new config and a new `entities` array and writes nothing it was given.
 
 Fixed in BOTH places, deliberately. `setConfig` now `.slice()`s, which protects
 the whole card rather than two methods; and the two writers build a new array
@@ -2693,8 +2891,8 @@ coordinates. That choice is load-bearing, and the alternative was built first an
 **Why not rewrite the config.** Rotating every coordinate once looks cheaper — no gesture path changes at
 all — but it has to enumerate every orientation-bearing value, and three of them are not in the config to
 enumerate. `_normalizeGlowConfig` defaults `shape: 'cone'`/`direction: 0`, so `glow: {enabled: true}` — the
-commonest glow config there is — carries no `direction` key and would keep pointing screen-down. `positions`
-is `{}` in `getStubConfig` and `_initializePositions` invents the rest inside the CARD, so a rewrite in the
+commonest glow config there is — carries no `direction` key and would keep pointing screen-down. `getStubConfig`
+emits no positions at all (`{}` before v1.59.0) and `_initializePositions` invents the rest inside the CARD, so a rewrite in the
 editor moves nothing for lights the user never dragged. And `getStubConfig` emits `icon_rotation: 0`, so
 "rotate it if present" tilts every glyph on every UI-added card. On top of that, `_normalizeGlowLength`
 clamps percents at 400% and inverting a numeric `aspect_ratio` is lossy (`1.6 → 0.63 → 1.59`), both
@@ -3175,7 +3373,17 @@ Two hardening notes on the sweep: the angular step is floored at `PI/256` and th
 
 ```
 setConfig(config)
+  ├─ config = unpackEntities(config)  (first statement: grouped entries -> legacy maps, §0)
   └─ if hass already set: _renderAll()
+
+Editor setConfig(config)
+  ├─ this._config = clone(unpackEntities(config, extras, unnamed)),
+  │    this._entityExtras = extras, this._unnamedEntries = unnamed  (both paths)
+  └─ unless _configFromEditor (HA's echo of our own emit): _render()
+
+Editor _fireConfigChanged()
+  └─ clone, strip edit flags, clean effect_presets
+       -> packEntities(flat, _entityExtras, _unnamedEntries) -> 'config-changed'
 
 set hass(hass)
   ├─ _holdHassWhileUnseen(): card detached (never the first call)
@@ -3224,6 +3432,7 @@ updateLights()
 - `SpatialLightColorCard.TEMP_TOLERANCE = 100` — Kelvin tolerance for temperature dedup and matching.
 - `SpatialLightColorCard.FIELD_PARTIAL_MAX = 32` — partial repaints of the light field in a row before the next painting draw repaints in full (§8).
 - `SpatialLightColorCard.FIELD_SCRATCH_IDLE_MS = 30000` / `FIELD_SCRATCH_HIDDEN_MS = 2000` — how long the partial painter's scratch canvas may sit unused while the page can be seen; the hidden limit is a guard only, since no partial repaint runs while the page is hidden (§8f).
+- `SpatialLightColorCard.ENTITY_SETTING_KEYS` — the eleven `[short key, legacy map]` pairs a light's `entities:` entry can carry, in the order the editor writes them; read by `unpackEntities` and `packEntities` (§0). Must name the same maps as the editor's `ENTITY_KEYED_OVERRIDES` (§8c-i).
 
 ---
 

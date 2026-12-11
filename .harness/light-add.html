@@ -5,6 +5,8 @@
 .pvcol{flex:1;min-width:0}</style></head><body>
 <div class="dlg"><div class="edcol" id="edcol"></div><div class="pvcol"><hui-card-preview id="pv"></hui-card-preview></div></div>
 <script>
+const flatCfg=(c)=>{const C=customElements.get('spatial-light-color-card');return (c&&C&&C.unpackEntities)?C.unpackEntities(c):c;}; // v1.59.0: the editor saves the grouped entities form
+let GROUPED=null; // the last config the editor emitted, as emitted; CONFIG is its flat view
 class HuiCardPreview extends HTMLElement{}customElements.define('hui-card-preview',HuiCardPreview);
 class HaIcon extends HTMLElement{}customElements.define('ha-icon',HaIcon);
 class HaCard extends HTMLElement{}customElements.define('ha-card',HaCard);
@@ -49,7 +51,7 @@ function mountCard(){
   const pv=document.getElementById('pv'); pv.innerHTML='';
   card=document.createElement('spatial-light-color-card');
   // Kept so a probe can assert the card really was handed a frozen object.
-  window.LAST_SET=deepFreeze(JSON.parse(JSON.stringify(CONFIG)));
+  window.LAST_SET=deepFreeze(JSON.parse(JSON.stringify(GROUPED||CONFIG)));
   card.setConfig(window.LAST_SET); card.hass=hass;
   pv.appendChild(card); window.card=card;
 }
@@ -58,10 +60,10 @@ function mountEditor(){
   editor=document.createElement('spatial-light-color-card-editor');
   editor.hass=hass; editor.setConfig(deepFreeze(JSON.parse(JSON.stringify(CONFIG))));
   col.appendChild(editor); window.editor=editor;
-  editor.addEventListener('config-changed',(e)=>{ CONFIG=e.detail.config; mountCard(); });
+  editor.addEventListener('config-changed',(e)=>{ GROUPED=e.detail.config; CONFIG=flatCfg(GROUPED); mountCard(); });
 }
 async function reset(cfg){
-  CONFIG=JSON.parse(JSON.stringify(cfg||ORIGINAL));
+  CONFIG=JSON.parse(JSON.stringify(cfg||ORIGINAL)); GROUPED=null;
   mountEditor(); mountCard(); await sleep(500);
 }
 window.boot=async function(){ await reset(); return true; };

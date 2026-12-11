@@ -16,7 +16,7 @@ class SpatialLightColorCard extends HTMLElement {
    * console on load, because "is the browser serving a cached copy?" is
    * otherwise unanswerable and wastes a debugging round trip every time.
    */
-  static BUILD = 'v1.58.0 (fork-maxi1134)';
+  static BUILD = 'v1.59.0 (fork-maxi1134)';
   // Accepted values for background_image.rendering (CSS image-rendering).
   static IMAGE_RENDERING_MODES = ['auto', 'smooth', 'high-quality', 'crisp-edges', 'pixelated'];
 
@@ -1158,8 +1158,176 @@ class SpatialLightColorCard extends HTMLElement {
     this._zigbeeGroupsRefreshTimer = null;
   }
 
+  /**
+   * The per-light settings a light can carry under its own `entities:` entry,
+   * as [short key, legacy top-level map]. The value under the short key is
+   * exactly what the legacy map holds for that id, verbatim, so the two forms
+   * can always be converted into each other without interpreting anything:
+   *
+   *   entities:                          entities:
+   *     - entity: light.hall               - light.hall
+   *       position: {x: 40, y: 20}       positions:
+   *       lumens: 1600                     light.hall: {x: 40, y: 20}
+   *                                      lumens_overrides:
+   *                                        light.hall: 1600
+   *
+   * The order here is the order the editor writes the keys in. It must list
+   * every map setConfig reads per entity; `entities-grouped.test.js` checks
+   * it against the editor's ENTITY_KEYED_OVERRIDES.
+   */
+  static ENTITY_SETTING_KEYS = [
+    ['position', 'positions'],
+    ['size', 'size_overrides'],
+    ['label', 'label_overrides'],
+    ['icon_only', 'icon_only_overrides'],
+    ['icon_rotation', 'icon_rotation_overrides'],
+    ['icon_mirror', 'icon_mirror_overrides'],
+    ['glow', 'glow_overrides'],
+    ['color', 'color_overrides'],
+    ['lumens', 'lumens_overrides'],
+    ['group_exempt', 'group_exempt_overrides'],
+    ['style', 'style_overrides'],
+  ];
+
+  /** An id an `{entity: ...}` entry can stand for: a non-blank string. */
+  static _isEntityId(id) {
+    return typeof id === 'string' && id.trim() !== '';
+  }
+
+  /**
+   * The grouped `entities:` form, folded back into the legacy one.
+   *
+   * Returns a NEW config; the input is never written (HA deep-freezes it).
+   * `entities` becomes the plain id list, order and duplicates exactly as
+   * written, and every short key on an entry lands in its legacy map. A
+   * setting under the entry beats the same id in a top-level map: it is the
+   * one written next to the light. Entries are applied in list order, so a
+   * repeated id's later entry wins a key both set.
+   *
+   * Anything in `entities` that is not a plain object -- a bare id, and also
+   * whatever junk v1.58.0 accepted (null, numbers, arrays) -- is kept as it
+   * is, so a legacy config's `entities` comes out exactly as it went in. An
+   * object with no usable string `entity` names no light, so the card draws
+   * nothing for it and it is left out of `entities`; pass `unnamed` (an
+   * array) to collect such entries whole, in order -- the editor does, so a
+   * typo'd `entity:` does not delete the entry and every setting under it
+   * the next time the card is saved. Unknown keys on an entry are not the
+   * card's business; pass `extras` to collect them as `{id: {key: value}}`
+   * (the editor does, to write them back).
+   *
+   * A legacy map that is an empty object, with nothing merged into it, is
+   * left out: setConfig reads an absent map and `{}` identically, and the
+   * editor never writes one back (packEntities omits empty maps), so this is
+   * what keeps unpack(pack(unpack(X))) equal to unpack(X). A legacy config
+   * therefore comes out deep-equal to what it was, minus its empty maps.
+   */
+  static unpackEntities(config, extras = null, unnamed = null) {
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return config;
+    const out = { ...config };
+    if (!Array.isArray(config.entities)) return out;
+    const C = SpatialLightColorCard;
+    const isMap = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+    const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+    const mapOf = new Map(C.ENTITY_SETTING_KEYS);
+    const merged = {};
+    const entities = [];
+    for (const entry of config.entities) {
+      if (!isMap(entry)) { entities.push(entry); continue; }
+      const id = entry.entity;
+      if (!C._isEntityId(id)) {
+        if (Array.isArray(unnamed)) unnamed.push(entry);
+        continue;
+      }
+      entities.push(id);
+      for (const key of Object.keys(entry)) {
+        const val = entry[key];
+        if (key === 'entity' || val === undefined) continue;
+        const map = mapOf.get(key);
+        if (map) {
+          if (!own(merged, map)) merged[map] = {};
+          merged[map][id] = val;
+        } else if (extras) {
+          if (!own(extras, id)) extras[id] = {};
+          extras[id][key] = val;
+        }
+      }
+    }
+    out.entities = entities;
+    for (const [, map] of C.ENTITY_SETTING_KEYS) {
+      const top = config[map];
+      if (own(merged, map)) out[map] = Object.assign({}, isMap(top) ? top : null, merged[map]);
+      else if (isMap(top) && Object.keys(top).length === 0) delete out[map];
+    }
+    return out;
+  }
+
+  /**
+   * The inverse: a flat (legacy-shaped) config written in the grouped form.
+   * What the editor saves.
+   *
+   * Each id in `entities` that has settings becomes `{entity, ...}`, keys in
+   * ENTITY_SETTING_KEYS order, then its `extras` (unknown keys unpack
+   * collected); one with none stays a bare id. A repeated id carries its
+   * settings on its FIRST occurrence and is bare after that, so the list --
+   * and with it every marker -- is unchanged. A map entry whose id is not in
+   * `entities` (an orphan) stays in its top-level map; a map left empty is
+   * omitted; a map that is not an object at all is left as it is. `unnamed`
+   * (entries unpack could not attribute to any light) goes back at the END of
+   * `entities`, verbatim; the card skips them again, so no marker moves.
+   * Nothing pack is given is dropped -- what the editor keeps is decided by
+   * what unpack collected. Returns a new config; no argument is written.
+   */
+  static packEntities(config, extras = null, unnamed = null) {
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return config;
+    const out = { ...config };
+    if (!Array.isArray(config.entities)) return out;
+    const C = SpatialLightColorCard;
+    const isMap = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+    const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+    const shorts = new Set(C.ENTITY_SETTING_KEYS.map(([s]) => s));
+    const left = {};
+    for (const [, map] of C.ENTITY_SETTING_KEYS) {
+      if (isMap(config[map])) left[map] = { ...config[map] };
+    }
+    const seen = new Set();
+    out.entities = config.entities.map((id) => {
+      if (!C._isEntityId(id) || seen.has(id)) return id;
+      seen.add(id);
+      const entry = { entity: id };
+      for (const [short, map] of C.ENTITY_SETTING_KEYS) {
+        const m = left[map];
+        if (!m || !own(m, id)) continue;
+        if (m[id] !== undefined) entry[short] = m[id];
+        delete m[id];
+      }
+      const ex = extras && own(extras, id) && isMap(extras[id]) ? extras[id] : null;
+      if (ex) {
+        for (const key of Object.keys(ex)) {
+          if (key === 'entity' || shorts.has(key) || ex[key] === undefined) continue;
+          entry[key] = JSON.parse(JSON.stringify(ex[key]));
+        }
+      }
+      return Object.keys(entry).length > 1 ? entry : id;
+    });
+    if (Array.isArray(unnamed) && unnamed.length) {
+      out.entities = out.entities.concat(JSON.parse(JSON.stringify(unnamed)));
+    }
+    for (const map of Object.keys(left)) {
+      if (Object.keys(left[map]).length) out[map] = left[map];
+      else delete out[map];
+    }
+    return out;
+  }
+
   /** Home Assistant integration */
   setConfig(config) {
+    // FIRST, before anything reads it. Per-light settings written under the
+    // light's own `entities:` entry are folded back into the legacy maps, so
+    // every line below -- the normalizers, _config, the memo keys, the
+    // floating panel's storage key (a hash of the entity list) -- sees
+    // exactly what the same config written the old way gives. A legacy
+    // config normalizes exactly as it did before.
+    config = SpatialLightColorCard.unpackEntities(config);
     if (!config.entities || !Array.isArray(config.entities)) {
       throw new Error('You must specify entities as an array');
     }
@@ -16808,6 +16976,9 @@ class SpatialLightColorCard extends HTMLElement {
     if (this._config.color_overrides && Object.keys(this._config.color_overrides).length) {
       yamlLines.push('color_overrides:');
       Object.entries(this._config.color_overrides).forEach(([entity, val]) => {
+        // `color:` with nothing after it is null. Every other reader skips
+        // it; this one threw on every full render, so the card never drew.
+        if (val === null || val === undefined) return;
         if (typeof val === 'string') {
           yamlLines.push(`${indent}${entity}: "${val}"`);
         } else {
@@ -17006,17 +17177,20 @@ class SpatialLightColorCard extends HTMLElement {
     const lights = Array.isArray(entities)
       ? entities.filter(e => typeof e === 'string' && e.startsWith('light.')).slice(0, 3)
       : [];
+    // No empty per-entity maps (`positions: {}`, `size_overrides: {}`, ...):
+    // per-light settings live under each light's own `entities:` entry now,
+    // setConfig reads an absent map exactly like an empty one, and a card
+    // saved straight from the picker would otherwise keep seven empty
+    // top-level blocks the editor never writes.
     return {
-      entities: lights, positions: {}, title: '',
+      entities: lights, title: '',
       // No canvas_height: with a plan image the canvas takes the image's own
       // ratio, and without one setConfig's 450 default applies anyway.
       grid_size: 25, label_mode: 'smart',
       always_show_controls: false, controls_below: true,
       default_entity: null, show_entity_icons: true, icon_style: 'mdi',
-      light_size: 56, icon_only_mode: false, size_overrides: {}, icon_only_overrides: {},
-      lumens_overrides: {},
-      group_exempt_overrides: {},
-      icon_rotation: 0, icon_rotation_overrides: {}, icon_mirror: 'none', icon_mirror_overrides: {},
+      light_size: 56, icon_only_mode: false,
+      icon_rotation: 0, icon_mirror: 'none',
       // Aligned with `setConfig` defaults so removing the field from YAML doesn't
       // visually change the card's appearance.
       switch_on_color: '#ffa500', switch_off_color: '#3a3a3a', scene_color: '#6366f1',
@@ -17059,6 +17233,21 @@ class SpatialLightColorCardEditor extends HTMLElement {
     super();
     this.attachShadow({ mode: 'open' });
     this._config = {};
+    /**
+     * Keys on a light's `entities:` entry the card does not know (`{id:
+     * {key: value}}`). `this._config` is always the FLAT form, so they have
+     * nowhere to live in it; they are kept here and written back onto the
+     * light's entry on save. Per-entity state like the override maps, so it
+     * follows the light through removal, undo and Cancel.
+     */
+    this._entityExtras = {};
+    /**
+     * `entities:` entries with no usable `entity` (a typo'd key, an HA
+     * `{type: divider}` row), verbatim. They name no light, so the card and
+     * every writer here ignore them, but they are the user's YAML: kept here
+     * and written back at the end of `entities:` on save, never dropped.
+     */
+    this._unnamedEntries = [];
     this._hass = null;
     this._configFromEditor = false;
     this._editorId = Math.random().toString(36).substr(2, 9);
@@ -17419,7 +17608,17 @@ class SpatialLightColorCardEditor extends HTMLElement {
   }
 
   setConfig(config) {
-    this._config = JSON.parse(JSON.stringify(config));
+    // ALWAYS flat, on both paths below. Every writer in this editor addresses
+    // the legacy maps (`this._config.positions[id] = ...`), so a grouped
+    // config -- which is what _fireConfigChanged emits, and therefore what
+    // HA's round trip hands straight back -- is unpacked before anything
+    // keeps it. Unknown keys on an entry go to _entityExtras, entries that
+    // name no light to _unnamedEntries.
+    const extras = {};
+    const unnamed = [];
+    this._config = JSON.parse(JSON.stringify(SpatialLightColorCard.unpackEntities(config, extras, unnamed)));
+    this._entityExtras = JSON.parse(JSON.stringify(extras));
+    this._unnamedEntries = JSON.parse(JSON.stringify(unnamed));
     // Strip edit-session flags that older versions persisted into saved
     // configs — the next save then writes clean YAML. Edit mode itself
     // lives in _editPositionsActive, never in config.
@@ -17457,13 +17656,13 @@ class SpatialLightColorCardEditor extends HTMLElement {
 
   _fireConfigChanged() {
     this._configFromEditor = true;
-    const config = JSON.parse(JSON.stringify(this._config));
+    const flat = JSON.parse(JSON.stringify(this._config));
     // Defense in depth: edit-session flags must never reach a saved config.
-    delete config._edit_positions;
-    delete config._editor_id;
+    delete flat._edit_positions;
+    delete flat._editor_id;
     // Clean effect_presets: omit empty default values for clean YAML
-    if (Array.isArray(config.effect_presets)) {
-      config.effect_presets = config.effect_presets.map(ep => {
+    if (Array.isArray(flat.effect_presets)) {
+      flat.effect_presets = flat.effect_presets.map(ep => {
         const clean = { effect: ep.effect, icon: ep.icon };
         if (Array.isArray(ep.lights) && ep.lights.length > 0) clean.lights = ep.lights;
         if (ep.filter_default) clean.filter_default = ep.filter_default;
@@ -17471,6 +17670,11 @@ class SpatialLightColorCardEditor extends HTMLElement {
         return clean;
       });
     }
+    // Saved GROUPED, always: each light's settings under its own entities
+    // entry. This is the one place the editor emits a config, so a card
+    // written the old way is converted the first time it is saved here, and
+    // nothing upstream of this line has to know the grouped form exists.
+    const config = SpatialLightColorCard.packEntities(flat, this._entityExtras, this._unnamedEntries);
     this.dispatchEvent(new CustomEvent('config-changed', {
       detail: { config },
       bubbles: true,
@@ -17499,8 +17703,9 @@ class SpatialLightColorCardEditor extends HTMLElement {
     const step = SpatialLightColorCard.normalizeRotation(deg);
     if (!step) return;
     // Normalize the BASE as well as the step: the editor's setConfig copies the
-    // raw Lovelace config verbatim, so a hand-written `plan_rotation: 45`
-    // would otherwise accumulate to 135 rather than snapping to a quarter.
+    // Lovelace config (unpacked, otherwise verbatim), so a hand-written
+    // `plan_rotation: 45` would otherwise accumulate to 135 rather than
+    // snapping to a quarter.
     const base = SpatialLightColorCard.normalizeRotation(this._config.plan_rotation);
     const next = SpatialLightColorCard.rotateAngle(base, step);
     // 0 is the default, so clear the key rather than writing `plan_rotation: 0`
@@ -17520,6 +17725,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
       const map = this._config[key];
       if (map && typeof map === 'object') delete map[entity];
     }
+    if (this._entityExtras) delete this._entityExtras[entity];
     if (this._expandedEntity === entity) this._expandedEntity = null;
   }
 
@@ -17531,6 +17737,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
     const snap = {
       entities: JSON.parse(JSON.stringify(this._config.entities || [])),
       maps: {},
+      extras: JSON.parse(JSON.stringify(this._entityExtras || {})),
     };
     for (const key of SpatialLightColorCardEditor.ENTITY_KEYED_OVERRIDES) {
       snap.maps[key] = this._config[key] === undefined
@@ -17547,6 +17754,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
       if (snap.maps[key] === undefined) delete this._config[key];
       else this._config[key] = snap.maps[key];
     }
+    if (snap.extras) this._entityExtras = JSON.parse(JSON.stringify(snap.extras));
   }
 
   _pushPositionHistory() {
@@ -18614,8 +18822,8 @@ class SpatialLightColorCardEditor extends HTMLElement {
           </div>
           <div class="override-sublabel">Stops this one light projecting, whatever the card is set to.
             Leave it off and the light follows Light Projection like every other.${glowOverrideForced
-              ? ' <strong>This light is currently forced ON in YAML</strong> (glow_overrides.enabled:'
-                + ' true), which this switch cannot express — touching it will clear that.'
+              ? ' <strong>This light is currently forced ON in YAML</strong> (enabled: true in its'
+                + ' glow settings), which this switch cannot express — touching it will clear that.'
               : ''}</div>
           <div class="override-row">
             <label>Shape</label>

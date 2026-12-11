@@ -5,6 +5,8 @@
 .pvcol{flex:1;min-width:0}</style></head><body>
 <div class="dlg"><div class="edcol" id="edcol"></div><div class="pvcol"><hui-card-preview id="pv"></hui-card-preview></div></div>
 <script>
+const flatCfg=(c)=>{const C=customElements.get('spatial-light-color-card');return (c&&C&&C.unpackEntities)?C.unpackEntities(c):c;}; // v1.59.0: the editor saves the grouped entities form
+let GROUPED=null; // the last config the editor emitted, as emitted; CONFIG is its flat view
 class HuiCardPreview extends HTMLElement{}customElements.define('hui-card-preview',HuiCardPreview);
 class HaIcon extends HTMLElement{}customElements.define('ha-icon',HaIcon);
 class HaCard extends HTMLElement{}customElements.define('ha-card',HaCard);
@@ -24,7 +26,7 @@ let card, editor, rebuilds=0;
 function mountCard(){
   const pv=document.getElementById('pv'); pv.innerHTML='';
   card=document.createElement('spatial-light-color-card');
-  card.setConfig(JSON.parse(JSON.stringify(CONFIG)));   // HA's order: config, hass, THEN append
+  card.setConfig(JSON.parse(JSON.stringify(GROUPED||CONFIG)));   // HA's order: config, hass, THEN append
   card.hass=hass; pv.appendChild(card); window.card=card; rebuilds++;
 }
 function mountEditor(){
@@ -32,7 +34,7 @@ function mountEditor(){
   editor=document.createElement('spatial-light-color-card-editor');
   editor.hass=hass; editor.setConfig(JSON.parse(JSON.stringify(CONFIG)));
   col.appendChild(editor); window.editor=editor;
-  editor.addEventListener('config-changed',(e)=>{ CONFIG=e.detail.config; mountCard(); });
+  editor.addEventListener('config-changed',(e)=>{ GROUPED=e.detail.config; CONFIG=flatCfg(GROUPED); mountCard(); });
 }
 window.boot=async function(){ mountEditor(); mountCard(); await new Promise(r=>setTimeout(r,700)); return true; };
 // Zoom must survive the preview rebuild a committed wall causes.

@@ -3,6 +3,7 @@
 <style>body{margin:0;background:#111;color:#ddd;font:12px system-ui}#host{width:720px}#ed{width:520px}</style>
 </head><body><div id="host"></div><div id="ed"></div>
 <script>
+const flatCfg=(c)=>{const C=customElements.get('spatial-light-color-card');return (c&&C&&C.unpackEntities)?C.unpackEntities(c):c;}; // v1.59.0: the editor saves the grouped entities form
 class HaIcon extends HTMLElement{}customElements.define('ha-icon',HaIcon);
 class HaCard extends HTMLElement{}customElements.define('ha-card',HaCard);
 class HaSwitch extends HTMLElement{get checked(){return !!this._c}set checked(v){this._c=!!v}}
@@ -270,7 +271,7 @@ window.editor=async function(){
   const state=sws.map(sw=>[sw.dataset.entity, !!sw.checked]);
   // flip one on and read the config it fires
   let fired=null;
-  ed.addEventListener('config-changed', (e)=>{fired=e.detail.config;});
+  ed.addEventListener('config-changed', (e)=>{fired=flatCfg(e.detail.config);});
   const target=sws.find(sw=>sw.dataset.entity==='light.ceiling_b');
   if(target){ target.checked=true; target.dispatchEvent(new Event('change',{bubbles:true})); }
   await tick(250);

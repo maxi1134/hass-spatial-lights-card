@@ -2,6 +2,7 @@
 <style>body{margin:0;background:#111;color:#ddd;font:12px system-ui}#host{width:560px}#ed{width:480px}</style>
 </head><body><div id="host"></div><div id="ed"></div>
 <script>
+const flatCfg=(c)=>{const C=customElements.get('spatial-light-color-card');return (c&&C&&C.unpackEntities)?C.unpackEntities(c):c;}; // v1.59.0: the editor saves the grouped entities form
 class HaIcon extends HTMLElement{}customElements.define('ha-icon',HaIcon);
 class HaCard extends HTMLElement{}customElements.define('ha-card',HaCard);
 class HaSwitch extends HTMLElement{get checked(){return !!this._c}set checked(v){this._c=!!v}}
@@ -209,14 +210,14 @@ window.perEntityDisable=async function(){
 
   // 3. checking writes enabled:false and nothing else
   ed=await mk(null);
-  let fired=null; ed.addEventListener('config-changed',(e)=>{fired=e.detail.config;});
+  let fired=null; ed.addEventListener('config-changed',(e)=>{fired=flatCfg(e.detail.config);});
   let t=sw(ed,'light.a'); t.checked=true; t.dispatchEvent(new Event('change',{bubbles:true}));
   await tick(250);
   out.onCheck = fired && fired.glow_overrides && fired.glow_overrides['light.a'];
 
   // 4. unchecking DELETES the key, and drops an override left holding nothing
   ed=await mk({'light.a':{enabled:false}});
-  fired=null; ed.addEventListener('config-changed',(e)=>{fired=e.detail.config;});
+  fired=null; ed.addEventListener('config-changed',(e)=>{fired=flatCfg(e.detail.config);});
   t=sw(ed,'light.a'); t.checked=false; t.dispatchEvent(new Event('change',{bubbles:true}));
   await tick(250);
   out.onUncheck = fired ? (fired.glow_overrides||{}) : null;
@@ -224,7 +225,7 @@ window.perEntityDisable=async function(){
 
   // 5. ...but must not take a sibling key with it
   ed=await mk({'light.a':{enabled:false, intensity:0.3}});
-  fired=null; ed.addEventListener('config-changed',(e)=>{fired=e.detail.config;});
+  fired=null; ed.addEventListener('config-changed',(e)=>{fired=flatCfg(e.detail.config);});
   t=sw(ed,'light.a'); t.checked=false; t.dispatchEvent(new Event('change',{bubbles:true}));
   await tick(250);
   out.keepsSiblings = !!(fired && fired.glow_overrides && fired.glow_overrides['light.a']
@@ -478,7 +479,7 @@ window.overrideEditApplies=async function(){
   out.bound=!!inp;
   if(inp){ inp.value='0.2'; inp.dispatchEvent(new Event('change')); await tick(60); }
   const cfg=emitted[emitted.length-1]||{};
-  out.glow=cfg.glow||null; out.overrides=cfg.glow_overrides||null;
+  out.glow=cfg.glow||null; out.overrides=flatCfg(cfg).glow_overrides||null;
   const full=(x)=>Object.assign({type:'custom:spatial-light-color-card',entities:ids,
     positions:{'light.a':{x:35,y:45},'light.b':{x:70,y:60}}}, JSON.parse(JSON.stringify(x)));
   const pool=await window.energy(full(base));
