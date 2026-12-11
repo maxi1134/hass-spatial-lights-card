@@ -84,19 +84,23 @@ window.field=async function(){
   return out;
 };
 
-// The CLASSIC renderer paints a .light-glow div instead, so measure its box.
-window.classic=async function(){
+// GLOW-ONLY: `glow.enabled: true` with the light field NOT switched on. Until
+// v1.58.0 that was the per-light element renderer (a .light-glow div per lamp);
+// now the field is the only renderer and paints it, so the same five brightness
+// shapes are measured on the canvas, with the same verdicts as field().
+window.glowOnly=async function(){
   const out={};
   for (const [name,attrs] of Object.entries(CASES)) {
     await mountOne(attrs, {light_field:{enabled:false}});
-    const g=card.shadowRoot.querySelector('.light-glow');
-    const cs=g?getComputedStyle(g):null;
-    const b=g?g.getBoundingClientRect():null;
-    out[name]=g?{opacity:cs.opacity, w:Math.round(b.width), h:Math.round(b.height)}:{noGlow:true};
+    out[name]=Object.assign(energy(), {fieldActive:card._fieldActive,
+      glowDivs:card.shadowRoot.querySelectorAll('.light-glow').length});
   }
   out._verdict={
-    onoffVisible: parseFloat(out.onoff.opacity||0)>0 && (out.onoff.w||0)>0,
-    onoffMatchesFull: out.onoff.opacity===out.full.opacity && out.onoff.w===out.full.w,
+    paintsViaField: Object.keys(CASES).every(k=>out[k].fieldActive===true && out[k].glowDivs===0),
+    onoffProjects: (out.onoff.energy||0)>0,
+    onoffMatchesFull: out.onoff.energy===out.full.energy,
+    fullBrighterThanHalf: (out.full.energy||0)>(out.half.energy||0),
+    zeroStaysDim: (out.zero.energy||0) < (out.full.energy||0)/5,
   };
   return out;
 };
@@ -147,5 +151,6 @@ window.slider=async function(){
   return {sliderValue:b?b.value:null, disabled:b?b.disabled:null};
 };
 </script>
-<script>document.write('<script src="../hass-spatial-lights-card.js?v='+Date.now()+'"><\/script>');</script>
+<script>const SRC=new URLSearchParams(location.search).get('src')||'../hass-spatial-lights-card.js';
+document.write('<script src="'+SRC+(SRC.includes('?')?'&':'?')+'v='+Date.now()+'"><\/script>');</script>
 </body></html>

@@ -19,6 +19,14 @@ CSS, theming, and the whole base configuration &mdash;
 [is documented upstream](https://github.com/Mihonarium/hass-spatial-lights-card#readme)
 and works here exactly as it does there.
 
+**One exception: the glow.** Upstream's *Glow Effects* section describes the
+original renderer, which draws each light as its own element. This fork no longer
+has that renderer (since v1.58.0). Every projected light is drawn by the
+[light field](#light-diffusion-light_field), your `glow` keys still say what each
+light emits, and `glow.blur` and `glow.edge_softness` are accepted but do nothing.
+If you are coming from the original card, read
+[Coming from the original card's glow](#coming-from-the-original-cards-glow).
+
 I have 130-odd Zigbee devices and a good chunk of them are lights. The original
 card solved the hard half of the problem: it put them on a floor plan, so you
 grab a room by dragging a box round it instead of scrolling a list of names.
@@ -124,16 +132,18 @@ This is the part I forked the card for.
 
 ### Light Diffusion (`light_field`)
 
-The original renderer gives each light its own element, so where two glows
-overlap the topmost simply wins and the colours never mix &mdash; and each light's
-wall shadow is trapped inside its own box, so a wall cannot shadow a
-*neighbouring* light's spill.
+The original card gives each light its own element, so where two glows overlap
+the topmost simply wins and the colours never mix &mdash; and each light's wall
+shadow is a bitmap mask cut to that element's own box.
 
-`light_field` replaces all of that with one shared canvas layered over the plan.
+The light field replaces all of that with one shared canvas layered over the plan.
 Every light paints onto that single surface **additively**, so overlapping lights
 merge like real light: a red pool crossing a blue pool is genuinely magenta and
 genuinely brighter. Walls become true occluders that **cast shadows**, computed
 as exact visibility polygons rather than approximated with a bitmap mask.
+
+Since v1.58.0 it is the only way this card draws light. The original per-light
+renderer is gone, and so is the choice between the two.
 
 ```yaml
 light_field: true      # shorthand for {enabled: true}
@@ -142,12 +152,33 @@ light_field: true      # shorthand for {enabled: true}
 That single line is enough. Every light diffuses its own colour across the plan,
 and any walls you have configured block it.
 
+#### Which lights project
+
+A light is drawn when it is on and projection is on for it. Three settings decide
+that, and the most specific one you have set wins:
+
+1. **That light:** `enabled` in its `glow_overrides` entry. The editor's
+   [Disable glow](#disable-glow-per-light) writes `false` there.
+2. **The whole card:** `glow.enabled`, which is what the editor's **Project light
+   onto the plan** switch writes.
+3. **Neither set:** `light_field.enabled`. `true` projects every light; `false`, or
+   no `light_field` at all, projects none.
+
+So `glow: {enabled: true}` lights the plan just as `light_field: true` does,
+`glow: {enabled: false}` keeps it dark even with `light_field: true`, and a card
+that sets none of the three draws no light and gets no light canvas at all (only
+the walls, if you [ask to see them](#walls-and-shadows)). The same goes for a card
+without `light_field: true` where every light ends up switched off, say
+`glow: {enabled: true}` with **Disable glow** on each one: no light, no canvas.
+`light_field: {enabled: false}` is still accepted. It no longer picks a renderer;
+it just means "do not turn projection on for lights nobody configured".
+
 ```yaml
 light_field:
   enabled: true
   over_plan: normal    # how the layer blends with the plan
   exposure: 1.0        # global brightness of the diffusion
-  radius: 190          # reach for lights with no glow config of their own
+  radius: 190          # reach for lights with no emission settings of their own
   samples: 5           # soft shadows: 1 = hard edges, 3/5/9 = penumbra
   source_radius: 8     # emitter size, only used when samples > 1
   ambient: 0.15        # a wide, faint second wash
@@ -155,12 +186,12 @@ light_field:
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `enabled` | `false` | Master switch. Off = the original per-light glow elements, unchanged |
+| `enabled` | `false` | Projects every light whose `glow` does not say otherwise. `false` leaves it to `glow.enabled` and the per-light overrides &mdash; see [Which lights project](#which-lights-project) |
 | `over_plan` | `normal` | `normal`, `screen`, `multiply`, `plus-lighter`, `overlay`, `soft-light`, `hard-light` |
 | `blend` | `lighter` | How lights accumulate with *each other*: `lighter` (additive) or `screen` |
 | `exposure` | `1.0` | 0&ndash;4 multiplier on the layer's alpha |
-| `radius` | `'19%'` | Reach for a light with no `glow` config. A percentage of the canvas, or a plain number for CSS px |
-| `falloff` | `smooth` | Same curves as `glow.falloff` |
+| `radius` | `'19%'` | Reach for a light with no emission settings of its own (no `glow` key besides `enabled`). A percentage of the canvas, or a plain number for CSS px |
+| `falloff` | `smooth` | Falloff for those same lights. Same curves as `glow.falloff` |
 | `samples` | `1` | `1`, `3`, `5`, `9` &mdash; area-light samples for soft shadows |
 | `source_radius` | `6` | px emitter radius; only meaningful when `samples > 1` |
 | `ambient` | `0` | 0&ndash;1 second, wider, low-intensity pass |
@@ -176,23 +207,63 @@ default. `screen` suits dark blueprints (it is a no-op over white). `multiply`
 suits white plans and is the most physically literal &mdash; a white floor under a red
 bulb really does look red &mdash; but it crushes a dark plan toward black.
 
-**Your existing `glow` config still applies.** `glow` and `light_field` are not
+**Your `glow` config is what each light emits.** `glow` and `light_field` are not
 two features: `glow` says **what each light emits** (shape, size, direction,
 spread, intensity, falloff, colour) and `light_field` says **how that emission is
-composited**. The editor presents them as one **Light Projection** section with a
-*Renderer* choice. Switching renderer changes nothing about your `glow` config.
+composited**. The editor presents them as one **Light Projection** section: the
+on/off switch, then an *Emission* block for `glow` and a *Diffusion* block for
+`light_field`, both shown while projection is on, and **Show walls** at the end,
+which is always there.
 
-The only two glow keys the diffused renderer ignores are `blur` and
-`edge_softness`, and the editor greys them out as *classic only*. Both existed to
-fake soft edges on a hard-edged element; the field's shadow edges are real
-geometry, and softening those is what `samples` / `source_radius` do. Set
-`samples: 1` for crisp shadow edges.
+The field reads your emission settings once the card-level `glow` block has any
+key besides `enabled`; whatever you leave out takes the `glow` defaults (a 60 &times;
+80 px cone pointing down). With nothing but `enabled` there &mdash; or no `glow`
+block at all &mdash; every light gets a round pool of `light_field.radius` instead,
+and the `shape`, sizes and `intensity` in `glow_overrides` are not read either (a
+per-light `color` still is). Give the card-level block any emission key and the
+overrides' shapes, sizes and intensity start to count. In the editor you do not have
+to think about it: changing a light's own Shape, Direction or Intensity writes the
+pool into the card-level block first, so the change shows up straight away.
+
+That jump from pool to cone is easy to trip over in the editor: switch projection
+on, nudge Intensity once, and every light used to shrink to a little cone. So the
+*Emission* rows now show the pool you are actually looking at (Shape *Round*,
+Width and Length twice the reach, the reach's falloff), and the first thing you
+change there writes those values into `glow` along with your change. The pool stays
+a pool and only what you touched moves (on lights with no per-light shape or
+intensity of their own: those start to count at that moment, see above). Pick
+*Oval* or *Cone* next and it starts from the size of the pool. Clearing a box that
+only shows the pool changes nothing; the value comes back. On a turned plan (`plan_rotation`) it also writes a
+`direction` of 360 minus the turn, which you will see in the Direction box. A round
+pool ignores it, but it is what keeps the walls' shadows exactly where they were,
+and if you later pick a directional shape it starts out pointing down the
+*screen*, as does any per-light shape with no direction of its own. Set Direction
+to taste after that.
+
+Once that has happened, **Reach** under Diffusion no longer resizes anything: it
+only sizes lights that have no emission settings, and now they all do. Change Width
+(and Length) in the *Emission* block instead.
+
+**`glow.blur` and `glow.edge_softness` do nothing** (since v1.58.0). They only ever
+worked on the original renderer, where they faked soft edges on a hard-edged
+element. Both are still accepted, so an existing config neither breaks nor warns,
+and the editor no longer shows them. They do still count as "a key besides
+`enabled`" above, so `glow: {enabled: true, blur: 12}` gets the cone, not the
+pool. For a soft edge on the pool itself, use a `falloff` (or `gradient_stops`)
+that fades out before the edge &mdash; `uniform` has a hard one. `samples` /
+`source_radius` soften shadow edges, not the pool's own; set `samples: 1` for
+crisp shadows.
 
 Cost is modest: 12 lights against 30 wall segments with 5-sample soft shadows
 measures ~6.5 ms for a full solve and ~1.1 ms once the visibility polygons are
 cached. They are keyed on geometry only, so colour and brightness changes never
-re-solve. A change to one light repaints only the part of the plan it lights. The
-card falls back to the original renderer if a 2D canvas is unavailable.
+re-solve. A change to one light repaints only the part of the plan it lights.
+
+**If the canvas is not there.** With no 2D canvas in the browser, or after the
+field fails to draw, the card shows its markers with no projected light and no
+drawn walls rather than breaking (in `icon_only_mode` and `minimal_ui` the markers
+get their coloured halos). There is no second renderer to take over any more. A
+failure is retried the next time the card's config changes.
 
 **On a slow tablet.** A wall tablet is usually the slowest screen in the house,
 and the light field is the heaviest thing this card draws. If yours struggles, try
@@ -202,6 +273,48 @@ stay sharp. The price is softer shadow edges, most visible where a door gap thro
 a hard shadow, which is why I left it off unless you ask for it. `quality: low` is
 the other lever: it drops the whole canvas, walls included, to one device pixel
 per CSS pixel.
+
+### Coming from the original card's glow
+
+Until v1.57.0 a config written for the original card &mdash; `glow: {enabled: true}`
+and no `light_field` &mdash; still rendered with the original per-light renderer.
+From v1.58.0 it renders through the light field. Nothing in your YAML has to
+change, and the same lights light up, but it looks different:
+
+- **Colours mix.** Overlapping pools add up (red and blue make magenta) instead of
+  the top one covering the other, and no pool paints over another light's marker.
+- **Shadows are exact.** Walls cast ray-cast shadows from each light. On a turned
+  plan (`plan_rotation`) the old renderer cut round lights' wall shadows at the
+  wrong angle, so their light crossed into the next room, a bug it had since
+  v1.20.0.
+- **Pools look tighter.** The old glows' gradients ran past the shape to the corner
+  of its box; the field's gradients fade out at the shape's own edge. If a light looks
+  smaller or dimmer than it did, raise its `width` / `length` or `intensity`.
+- **No soft edges from `blur` or `edge_softness`.** Both are ignored, so a
+  `uniform` falloff or a `custom` shape now has a hard edge.
+- **A bare `glow: {enabled: true}` becomes a round pool** of `light_field.radius`
+  (19% of the plan's width by default) instead of the small default cone. Add any
+  emission key, `shape: cone` for instance, to get the cone back.
+- **Per-light shapes need a card-level emission key.** With a bare
+  `glow: {enabled: true}`, the `shape`, sizes and `intensity` in `glow_overrides`
+  are not read (see [above](#light-diffusion-light_field)).
+- **No fade.** A light that switches on or off appears or goes at once instead of
+  fading over 400 ms.
+- **Selection dims in proportion.** While something is selected, every other light
+  paints at 30% of its own strength. The old renderer pinned them at 30% opacity,
+  which made a faint glow *brighter* when you selected something.
+- **Halos only where there is no pool.** In `icon_only_mode` and `minimal_ui` a
+  light the field draws loses the coloured halo round its icon, since its pool now
+  carries the colour. A light that does not project (one with **Disable glow**,
+  say) keeps its halo. On a `light_field: true` card nothing changes: no icon has
+  a halo while light is projected, as before.
+
+In the editor, the *Renderer* select and the *Blur* and *Edge Softness* rows are
+gone, the **Diffusion** settings show whenever projection is on, and **Show walls**
+sits at the end of the section where you can reach it with projection off. If you would
+rather keep the old look for now, v1.57.0 is the last release with the original
+renderer (HACS, **Redownload**, pick `v1.57.0`); it still has the turned-plan
+shadow bug.
 
 ### Sizes: percent, not pixels
 
@@ -248,8 +361,9 @@ room. Doors apply to the whole run, not to one edge.
 
 > **Seeing your walls afterwards.** Walls are invisible on a live dashboard by
 > default &mdash; they are occluders, not decoration. Set `light_field.show_walls:
-> always` to draw them permanently. That works even with `light_field` disabled,
-> so you can always check the geometry you drew:
+> always` (in the editor, **Light Projection &rarr; Show walls**) to draw them
+> permanently. That works on a card that projects no light too, so you can always
+> check the geometry you drew:
 > ```yaml
 > light_field:
 >   show_walls: always
@@ -300,8 +414,8 @@ editing.
 
 ### Wall colour
 
-Under **Appearance &rarr; Wall Color** in the editor, or in YAML. It applies to both
-renderers:
+Under **Appearance &rarr; Wall Color** in the editor, or in YAML. It applies wherever
+the walls are drawn, whether or not the card projects light:
 
 ```yaml
 light_field:
@@ -964,7 +1078,7 @@ Everything else is upstream's and
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `light_field` | map/bool | `{enabled: false}` | Shared-canvas light diffusion: colours merge additively and walls cast real shadows. See [Light Diffusion](#light-diffusion-light_field). |
+| `light_field` | map/bool | `{enabled: false}` | The light field, the card's only renderer of projected light: colours merge additively and walls cast real shadows. `true` projects every light whose `glow` does not say otherwise. See [Light Diffusion](#light-diffusion-light_field). |
 | `plan_rotation` | number | `0` | Quarter turn of the whole layout: `0`, `90`, `180` or `270`, clockwise. A view setting &mdash; your coordinates are never rewritten. See [Rotating the Plan](#rotating-the-plan). |
 | `color_bar_height` | number | `34` | Thickness of the four control bars, in px &mdash; the height of the three horizontal ones and the width of the brightness bar. Clamped to 12&ndash;120. |
 | `script_buttons` | list | `[]` | Buttons in the controls that run a script, scene or service against the selection. See [Script buttons](#script-buttons). |
@@ -977,11 +1091,12 @@ Everything else is upstream's and
 | `room_dividers` | list | `[]` | Walls that only exist for rooms, to split an open-plan space. Same forms as `glow_walls`; they cast no shadow and are never drawn. Draw them in the full-size editor's **Dividers** mode. |
 | `room_auto_doorways` | bool | `true` | Bridge doorway-sized gaps between facing wall ends when working out rooms. |
 
-And these extend options the original card already had:
+And these extend or change options the original card already had:
 
 | Option | What this fork adds |
 |---|---|
 | `background_image` | `auto_aspect`, `fit` and `rendering` &mdash; see [Uncropped plans](#uncropped-plans) |
+| `glow` | drawn by the light field, not one element per light; `enabled` turns projection on for the whole card; `blur` and `edge_softness` are accepted and ignored (since v1.58.0) &mdash; see [Coming from the original card's glow](#coming-from-the-original-cards-glow) |
 | `glow.width` / `glow.length` | accept a `'NN%'` percentage of the canvas, not just pixels &mdash; see [Sizes](#sizes-percent-not-pixels) |
 | `glow_walls` | the `points` polyline form, and `entity` / `blocks_when` for [doors](#doors--walls-that-open) |
 | `glow_overrides` | **Disable glow** as a per-light opt-out &mdash; see [that section](#disable-glow-per-light) |

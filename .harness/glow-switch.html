@@ -38,7 +38,8 @@ window.energy=async function(cfg){
   const cv=card.shadowRoot.querySelector('canvas.light-field');
   if(!cv) return {noCanvas:true, energy:0, litPx:0};
   const d=cv.getContext('2d').getImageData(0,0,cv.width,cv.height).data;
-  let e=0, lit=0, peak=0;
+  let e=0, lit=0, peak=0, h=0x811c9dc5;
+  for(let i=0;i<d.length;i++){ h^=d[i]; h=Math.imul(h,16777619)>>>0; }
   for(let i=0;i<d.length;i+=4){
     const a=d[i+3]/255;
     const l=(0.2126*d[i]+0.7152*d[i+1]+0.0722*d[i+2])*a;
@@ -46,19 +47,23 @@ window.energy=async function(cfg){
   }
   const px=cv.width*cv.height;
   return {energy:Math.round(e), litPx:lit, litFrac:Math.round(lit/px*1000)/1000,
-          peak:Math.round(peak), canvasPx:px};
+          peak:Math.round(peak), canvasPx:px, hash:h.toString(16)};
 };
 
 // The headline: does the switch actually switch anything?
 window.report=async function(){
   const off=await window.energy(USER(false));
   const on =await window.energy(USER(true));
-  // and with the classic renderer, for comparison
-  const cOff=await window.energy(Object.assign(USER(false),{light_field:{enabled:false}}));
-  const cOn =await window.energy(Object.assign(USER(true), {light_field:{enabled:false}}));
+  // ...and with light_field NOT switched on (glow-only). Until v1.58.0 that was
+  // the per-element renderer; now the field paints it, and since this glow
+  // block authors `enabled`, it must paint EXACTLY what the field-on card does.
+  const gOff=await window.energy(Object.assign(USER(false),{light_field:{enabled:false}}));
+  const gOn =await window.energy(Object.assign(USER(true), {light_field:{enabled:false}}));
   return {
     diffusedOff:off, diffusedOn:on,
-    classicOff:cOff, classicOn:cOn,
+    glowOnlyOff:gOff, glowOnlyOn:gOn,
+    glowOnlyOffHasNoCanvas: !!gOff.noCanvas,
+    glowOnlyOnMatchesDiffusedOn: gOn.energy === on.energy && gOn.energy > 0,
     // What the user should be able to rely on:
     switchOffMeansDark: off.energy === 0,
     onIsNotDimmerThanOff: on.energy >= off.energy,
@@ -82,12 +87,20 @@ window.stillWorks=async function(){
     out.wallStillDrawn = best[0]>150 && best[1]<90;
     out.wallPixel = best;
   } else out.wallStillDrawn=false;
-  // the legacy renderer must resume when the field is off
+  // glow.enabled with light_field off: the field is the painter (there is no
+  // other renderer to resume), and no per-light element is ever emitted
   await window.mount(Object.assign(USER(true),{light_field:{enabled:false}}));
-  out.legacyGlowDivs = card.shadowRoot.querySelectorAll('.light-glow').length;
-  // ...and must NOT be emitted while the field owns diffusion
+  out.glowOnlyFieldActive = card._fieldActive === true
+    && !!card.shadowRoot.querySelector('canvas.light-field');
+  out.glowOnlyNoGlowDivs = card.shadowRoot.querySelectorAll('.light-glow').length === 0;
   await window.mount(USER(true));
   out.noGlowDivsUnderField = card.shadowRoot.querySelectorAll('.light-glow').length === 0;
+  // nothing configured at all: no canvas, and the markers are all there is
+  await window.mount({type:'custom:spatial-light-color-card',entities:ids,
+    positions:{'light.a':{x:35,y:45},'light.b':{x:70,y:60}},
+    aspect_ratio:'2:1', background_image:{url:'floorplan.svg'}, icon_only_mode:true});
+  out.unconfiguredNoCanvas = !card.shadowRoot.querySelector('canvas.light-field') && card._fieldActive === false;
+  out.unconfiguredKeepsHalos = card.shadowRoot.querySelectorAll('.light-halo').length === ids.length;
   return out;
 };
 
@@ -244,12 +257,13 @@ window.cardLevelAgreement=async function(){
       positions:{'light.a':{x:35,y:45}}}, JSON.parse(JSON.stringify(cfg))));
     col.appendChild(ed); await tick(400);
     const sw=ed.shadowRoot.getElementById('cfgGlowEnabled');
-    // the header carries a "diffused"/"classic" suffix only while projecting
+    // the header carries an "on" suffix only while projecting
     const hdr=ed.shadowRoot.querySelector('#section-glow .section-title, #section-glow .section-header');
     rows.push({label, switchOn: sw?!!sw.checked:null,
       header: hdr ? hdr.textContent.replace(/\s+/g,' ').trim().slice(0,48) : null});
   }
-  return {rows, allResolved: rows.every(r=>r.switchOn!==null)};
+  return {rows, allResolved: rows.every(r=>r.switchOn!==null),
+    headerAgrees: rows.every(r=>/Light Projection\s*\u2014\s*on/.test(r.header||'')===r.switchOn)};
 };
 
 // A hand-written enabled:true is the one state the switch cannot show, so the
@@ -322,11 +336,169 @@ window.switchHonesty=async function(){
       positions:{'light.a':{x:35,y:45}}}, JSON.parse(JSON.stringify(cfg))));
     col.appendChild(ed); await tick(350);
     const sw=ed.shadowRoot.getElementById('cfgGlowEnabled');
+    // There is no renderer choice any more: the select must be gone.
     const sel=ed.shadowRoot.getElementById('cfgLfEnabled');
-    rows.push({label, switchOn: sw?!!sw.checked:null, renderer: sel?sel.value:null});
+    rows.push({label, switchOn: sw?!!sw.checked:null, rendererSelect: !!sel});
   }
-  return rows;
+  return {rows,
+    // every cell projects: an authored glow.enabled true, or (no glow block)
+    // light_field.enabled true -- except the authored false
+    pass: rows.every(r=>r.rendererSelect===false)
+      && rows.map(r=>r.switchOn).join()===[true,false,true,true].join()};
+};
+
+// Editor helpers for the three probes below.
+const mkEditor=async (cfg)=>{
+  const col=document.getElementById('ed'); col.innerHTML='';
+  const ed=document.createElement('spatial-light-color-card-editor');
+  ed.hass=hass;
+  const emitted=[];
+  ed.addEventListener('config-changed',(e)=>emitted.push(JSON.parse(JSON.stringify(e.detail.config))));
+  ed.setConfig(Object.assign({type:'custom:spatial-light-color-card',entities:ids,
+    positions:{'light.a':{x:35,y:45},'light.b':{x:70,y:60}}}, JSON.parse(JSON.stringify(cfg))));
+  col.appendChild(ed); await tick(400);
+  return {ed, emitted, $:(id)=>ed.shadowRoot.getElementById(id)};
+};
+// Hidden by one of the switched blocks (inline display:none on an ancestor)?
+const inHiddenBlock=(el)=>{
+  for (let n=el; n && n.nodeType===1; n=n.parentElement) if (n.style && n.style.display==='none') return true;
+  return false;
+};
+const flip=async (ed, on)=>{
+  const sw=ed.shadowRoot.getElementById('cfgGlowEnabled');
+  sw.checked=on; sw.dispatchEvent(new Event('change')); await tick(60);
+};
+const headerText=(ed)=>{
+  const h=ed.shadowRoot.querySelector('#section-glow .section-header h3');
+  return h ? h.textContent.replace(/\s+/g,' ').trim() : null;
+};
+
+// Show walls must be reachable with projection off: `show_walls: always` is the
+// one light_field option that matters on a card that projects nothing.
+window.showWallsReachable=async function(){
+  const {ed, emitted, $}=await mkEditor({light_field:{enabled:true}, glow:{enabled:false},
+    glow_walls:[{x1:10,y1:50,x2:60,y2:50}]});
+  const out={};
+  const sel=$('cfgLfShowWalls');
+  out.present=!!sel;
+  out.visibleSwitchOff=!!sel && !inHiddenBlock(sel);
+  out.diffusionHiddenSwitchOff=inHiddenBlock($('cfgLfQuality'));
+  await flip(ed,true);
+  out.visibleSwitchOn=!!sel && !inHiddenBlock(sel);
+  out.diffusionShownSwitchOn=!inHiddenBlock($('cfgLfQuality'));
+  out.headerOn=headerText(ed);
+  await flip(ed,false);
+  out.headerOff=headerText(ed);
+  out.visibleAfterOff=!!sel && !inHiddenBlock(sel);
+  sel.value='always'; sel.dispatchEvent(new Event('change')); await tick(60);
+  const last=emitted[emitted.length-1]||{};
+  out.writesShowWalls=!!(last.light_field && last.light_field.show_walls==='always');
+  out.keepsGlowOff=!!(last.glow && last.glow.enabled===false);
+  // ...and the card that config describes keeps its walls on the dashboard.
+  await window.mount(Object.assign({}, last, {light_field:Object.assign({}, last.light_field, {wall_color:'#ff0000', wall_width:6})}));
+  out.cardCanvas=!!card.shadowRoot.querySelector('canvas.light-field');
+  out.headerFollowsSwitch=/Light Projection\s*\u2014\s*on/.test(out.headerOn||'') && !/\u2014\s*on$/.test(out.headerOff||'');
+  out.pass=out.present && out.visibleSwitchOff && out.visibleSwitchOn && out.visibleAfterOff
+    && out.diffusionHiddenSwitchOff && out.diffusionShownSwitchOn && out.writesShowWalls
+    && out.keepsGlowOff && out.cardCanvas && out.headerFollowsSwitch;
+  return out;
+};
+
+// A new card switched on paints the light_field.radius pool. The Emission rows
+// must say so, and the first emission edit must change only what was touched --
+// it used to turn every light into the 60x80 px default cone.
+window.firstEditKeepsPool=async function(rot){
+  const extra=rot?{plan_rotation:rot}:{};
+  // Walls in reach of both lights: on a turned plan an unseeded direction moved shadow edges.
+  const base=Object.assign({aspect_ratio:'2:1', background_image:{url:'floorplan.svg'},
+    glow_walls:[{x1:10,y1:50,x2:60,y2:50},{x1:52,y1:20,x2:52,y2:80}]}, extra);
+  const turn=((Math.round((Number(rot)||0)/90)*90)%360+360)%360;
+  const {ed, emitted, $}=await mkEditor(base);
+  const out={};
+  await flip(ed,true);
+  const cfgOn=emitted[emitted.length-1];
+  out.shownShape=$('cfgGlowShape').value;
+  out.shownWidth=$('cfgGlowWidth').value;
+  out.shownFalloff=$('cfgGlowFalloff').value;
+  out.shownDirection=$('cfgGlowDirection').value;
+  out.shownLength=$('cfgGlowLength').value;
+  const mOn=await window.energy(cfgOn), eOn=mOn.energy;
+  // Intensity "edit" to the value it already shows (70%): nothing should change.
+  const sl=$('cfgGlowIntensity'); sl.value='70'; sl.dispatchEvent(new Event('change')); await tick(60);
+  const cfgSame=emitted[emitted.length-1];
+  out.seeded=cfgSame.glow;
+  const mSame=await window.energy(cfgSame), eSame=mSame.energy;
+  out.hashOn=mOn.hash; out.hashSame=mSame.hash;
+  sl.value='35'; sl.dispatchEvent(new Event('change')); await tick(60);
+  const cfgHalf=emitted[emitted.length-1];
+  const eHalf=(await window.energy(cfgHalf)).energy;
+  // Width edit on a fresh card: only the width changes, the shape stays round.
+  const f=await mkEditor(base);
+  await flip(f.ed,true);
+  f.$('cfgGlowWidth').value='20%'; f.$('cfgGlowWidth').dispatchEvent(new Event('change')); await tick(60);
+  const cfgW=f.emitted[f.emitted.length-1];
+  out.widthEdit=cfgW.glow;
+  // Clearing a row that only SHOWS the pool writes nothing and puts the value back
+  // (seeding then deleting left `shape: round` with no width: the 60 px default disc).
+  const c=await mkEditor(base);
+  await flip(c.ed,true);
+  const nBefore=c.emitted.length;
+  const clearRows=turn?['cfgGlowWidth','cfgGlowLength','cfgGlowDirection']:['cfgGlowWidth','cfgGlowLength'];
+  out.clear={};
+  for(const id of clearRows){ const el=c.$(id); const shown=el.value; el.value=''; el.dispatchEvent(new Event('change')); await tick(60);
+    out.clear[id]={shown, after:el.value}; }
+  out.clearEmitted=c.emitted.length-nBefore;
+  Object.assign(out,{eOn, eSame, eHalf, eWidth20:(await window.energy(cfgW)).energy});
+  out.showsPool=out.shownShape==='round' && out.shownWidth==='38%' && out.shownFalloff==='smooth';
+  out.sameEditSamePaint=eSame===eOn && eOn>0 && mSame.hash===mOn.hash;
+  // A turned plan seeds the direction that turns back to 0 (and shows it); an unturned one neither.
+  out.directionSeeded=turn ? (out.seeded.direction===360-turn && out.shownDirection===String(360-turn))
+    : (out.seeded.direction===undefined && out.shownDirection==='');
+  out.halfIsDimmer=eHalf>0 && eHalf<eOn;
+  out.widthEditStaysRound=cfgW.glow.shape==='round' && cfgW.glow.width==='20%';
+  // The seed writes length = width too (a disc ignores it; a later shape starts from it).
+  out.lengthSeeded=out.shownLength==='38%' && out.seeded.length==='38%';
+  out.clearKeepsPool=out.clearEmitted===0 && Object.values(out.clear).every((r)=>r.shown!=='' && r.after===r.shown);
+  out.pass=out.showsPool && out.sameEditSamePaint && out.halfIsDimmer && out.widthEditStaysRound && out.directionSeeded
+    && out.lengthSeeded && out.clearKeepsPool;
+  return out;
+};
+
+// A light's own Shape / Direction / Intensity on a pool card: the card reads override
+// emission keys only once the card-level block has one, so these rows used to change
+// nothing on screen. They now seed the pool into the card block first.
+window.overrideEditApplies=async function(){
+  const base={aspect_ratio:'2:1', background_image:{url:'floorplan.svg'}, light_field:{enabled:true}};
+  const {ed, emitted, $}=await mkEditor(base);
+  const out={};
+  const ent=(key,id)=>ed.shadowRoot.querySelector('.entity-overrides [data-key="'+key+'"][data-entity="'+id+'"]');
+  const shapeSel=ent('glowShape','light.a');
+  out.globalLabel=shapeSel&&shapeSel.options[0]?shapeSel.options[0].textContent.trim():null;
+  const inp=ent('glowIntensity','light.a');
+  out.bound=!!inp;
+  if(inp){ inp.value='0.2'; inp.dispatchEvent(new Event('change')); await tick(60); }
+  const cfg=emitted[emitted.length-1]||{};
+  out.glow=cfg.glow||null; out.overrides=cfg.glow_overrides||null;
+  const full=(x)=>Object.assign({type:'custom:spatial-light-color-card',entities:ids,
+    positions:{'light.a':{x:35,y:45},'light.b':{x:70,y:60}}}, JSON.parse(JSON.stringify(x)));
+  const pool=await window.energy(full(base));
+  const after=await window.energy(cfg);
+  // The same config written by hand paints the same pixels; the edit dims light.a only.
+  const yaml=await window.energy(full(Object.assign({}, base, {glow:{shape:'round', width:'38%', length:'38%'},
+    glow_overrides:{'light.a':{intensity:0.2}}})));
+  // Clearing it again does not seed anything.
+  const e2=await mkEditor(Object.assign({}, base, {glow_overrides:{'light.a':{intensity:0.2}}}));
+  const inp2=e2.ed.shadowRoot.querySelector('.entity-overrides [data-key="glowIntensity"][data-entity="light.a"]');
+  if(inp2){ inp2.value=''; inp2.dispatchEvent(new Event('change')); await tick(60); }
+  const c2=e2.emitted[e2.emitted.length-1]||{};
+  out.clearBound=!!inp2; out.clearWritesNoGlow=!!inp2 && !c2.glow;
+  Object.assign(out,{ePool:pool.energy, eAfter:after.energy, hashAfter:after.hash, hashYaml:yaml.hash});
+  out.seeded=!!out.glow && out.glow.shape==='round' && out.glow.width==='38%';
+  out.applies=after.energy>0 && after.energy<pool.energy && after.hash===yaml.hash;
+  out.pass=out.globalLabel==='Global (round)' && out.bound && out.seeded && out.applies && out.clearWritesNoGlow;
+  return out;
 };
 </script>
-<script>document.write('<script src="../hass-spatial-lights-card.js?v='+Date.now()+'"><\/script>');</script>
+<script>const SRC=new URLSearchParams(location.search).get('src')||'../hass-spatial-lights-card.js';
+document.write('<script src="'+SRC+(SRC.includes('?')?'&':'?')+'v='+Date.now()+'"><\/script>');</script>
 </body></html>

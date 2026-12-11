@@ -16,7 +16,7 @@ class SpatialLightColorCard extends HTMLElement {
    * console on load, because "is the browser serving a cached copy?" is
    * otherwise unanswerable and wastes a debugging round trip every time.
    */
-  static BUILD = 'v1.57.0 (fork-maxi1134)';
+  static BUILD = 'v1.58.0 (fork-maxi1134)';
   // Accepted values for background_image.rendering (CSS image-rendering).
   static IMAGE_RENDERING_MODES = ['auto', 'smooth', 'high-quality', 'crisp-edges', 'pixelated'];
 
@@ -1052,7 +1052,7 @@ class SpatialLightColorCard extends HTMLElement {
     /** The element _canvasObserver is observing — _installCanvasObserver's
      *  idempotency key. Always cleared together with the observer itself. */
     this._canvasObserverTarget = null;
-    this._glowResizeTimer = null;   // trailing debounce for resize-driven glow updates
+    this._glowResizeTimer = null;   // trailing debounce for resize-driven field redraws
     this._glowResizeLast = 0;
 
     /**
@@ -1415,11 +1415,6 @@ class SpatialLightColorCard extends HTMLElement {
       light_field: this._normalizeLightField(config.light_field),
     };
 
-    // Bump wall config version to invalidate per-entity wall mask caches
-    this._wallConfigVersion = (this._wallConfigVersion || 0) + 1;
-    this._wallMaskPerEntity = {};
-    if (this._wallMaskCache) this._wallMaskCache.clear();
-
     // The light field caches occluders in pixel space and visibility polygons
     // per light. Both are keyed off wall geometry, so drop them here.
     // _wallGeomVersion is a content hash rather than a blind counter: the HA
@@ -1454,8 +1449,6 @@ class SpatialLightColorCard extends HTMLElement {
     // card keeps showing a position stored for a DIFFERENT card.
     this._floatingPos = undefined;
     this._canvasElementCache = null;
-    this._customMaskCache = null;
-    this._wallMaskCache = null;
     this._alSwitchCache = null;
     this._alSwitchId = null;
 
@@ -1579,8 +1572,11 @@ class SpatialLightColorCard extends HTMLElement {
 
   /**
    * A DISPLACEMENT (a glow offset), which carries no translation term. Glow
-   * offsets are applied OUTSIDE the `rotate()` in the transform list, so they
-   * live in plan axes rather than the light's own frame and must turn with it.
+   * offsets are added to the light's position in screen axes, not in the
+   * light's own rotated frame (`_getFieldEmitter` adds them after placing the
+   * light; the per-element glow before v1.58.0 put them outside its
+   * `rotate()`, which is the same thing), so they live in plan axes and must
+   * turn with the plan.
    */
   static rotateVector(ox, oy, deg) {
     const R = SpatialLightColorCard._rot2;
@@ -1594,10 +1590,12 @@ class SpatialLightColorCard extends HTMLElement {
 
   /**
    * An angle in the card's convention: 0 = down, increasing CLOCKWISE on
-   * screen. Measured, not assumed -- the glow transform ends in
-   * `rotate(${direction}deg)` and CSS rotation is clockwise, so direction 90
-   * points LEFT (the config comment claiming "90=right" is wrong). Since the
-   * plan turn is clockwise too, the two share a sign and this is an addition.
+   * screen. Measured, not assumed -- the light field turns a directional
+   * shape's local +Y (down) by `direction` in its y-down frame, which is
+   * clockwise on screen, so direction 90 points LEFT (the config comment
+   * claiming "90=right" is wrong; the per-element glow before v1.58.0 did
+   * the same with a CSS `rotate()`). Since the plan turn is clockwise too,
+   * the two share a sign and this is an addition.
    */
   static rotateAngle(a, deg) {
     const n = Number(a);
@@ -1664,15 +1662,18 @@ class SpatialLightColorCard extends HTMLElement {
       length: 80,               // max length in px (height for directional shapes, diameter for round)
       width: 60,                // spread width in px
       intensity: 0.7,           // max opacity (0-1)
-      blur: 12,                 // blur radius in px
+      blur: 12,                 // accepted, no effect: see edge_softness
       offset_x: 0,              // horizontal offset from center
       offset_y: 0,              // vertical offset from center
       spread: 1.5,              // far-end width multiplier (1=no spread)
       start_width: 0,           // 0-1: width fraction at origin (0=point, 0.5=half-width) — used by semicone
       scale_with_brightness: true,
       color: null,              // null = use entity color
-      edge_softness: 0,         // 0-1: how soft/feathered the edges of the shape are
-      falloff: 'smooth',        // smooth, linear, exponential, sharp — gradient curve
+      // Accepted, no effect, like blur: both were read only by the per-light
+      // element renderer v1.58.0 removed. Kept so existing YAML neither breaks
+      // nor warns; the light field draws a footprint's edge hard.
+      edge_softness: 0,
+      falloff: 'smooth',       // smooth, linear, exponential, sharp — gradient curve
       gradient_stops: null,     // custom array of [position%, opacity] e.g. [[0, 1], [50, 0.3], [100, 0]]
       custom_shape: null,       // polar coords: [[angle°, radius 0-1], ...] — used with shape:'custom'
     };
@@ -1802,33 +1803,6 @@ class SpatialLightColorCard extends HTMLElement {
   }
 
   /**
-   * Build a smooth clip-path polygon string from custom shape polar coordinates.
-   * Interpolates between defined points with cosine smoothing for organic shapes.
-   * Returns a CSS polygon() value string.
-   */
-  _buildCustomShapePolygon(customShape) {
-    const sorted = [...customShape].sort((a, b) => a[0] - b[0]);
-
-    // Generate interpolated points every 5° for a smooth curve (72 points)
-    const numPoints = 72;
-    const points = [];
-
-    for (let i = 0; i < numPoints; i++) {
-      const angleDeg = (i / numPoints) * 360;
-      const radius = this._interpolateCustomRadius(sorted, angleDeg);
-
-      // Convert polar to cartesian percentage coordinates.
-      // Convention: 0° = down (+y), 90° = right (+x), clockwise.
-      const angleRad = (angleDeg * Math.PI) / 180;
-      const x = 50 + radius * 50 * Math.sin(angleRad);
-      const y = 50 + radius * 50 * Math.cos(angleRad);
-      points.push(`${x.toFixed(2)}% ${y.toFixed(2)}%`);
-    }
-
-    return points.join(', ');
-  }
-
-  /**
    * Cosine-interpolate the radius at a given angle between surrounding
    * defined points in a sorted polar shape array.
    */
@@ -1871,294 +1845,6 @@ class SpatialLightColorCard extends HTMLElement {
     return before[1] * (1 - t2) + after[1] * t2;
   }
 
-  /**
-   * Get a cached canvas-generated mask data URL for a custom shape with soft edges.
-   * The mask is a greyscale image where white = fully opaque, black = fully transparent.
-   * The shape boundary follows the polar coordinates, and the edge_softness controls
-   * how gradual the transition is from opaque interior to transparent exterior.
-   */
-  _getCustomShapeMaskUrl(customShape, edgeSoftness, glowSize) {
-    if (!this._customMaskCache) this._customMaskCache = new Map();
-
-    // Adaptive mask resolution: use smaller canvas for smaller glows
-    const maskRes = glowSize <= 80 ? 128 : glowSize <= 160 ? 192 : 256;
-
-    // Build cache key efficiently — avoid JSON.stringify on every call
-    let key = `${maskRes}:${(edgeSoftness * 1000) | 0}:`;
-    for (let i = 0; i < customShape.length; i++) {
-      key += `${customShape[i][0]},${(customShape[i][1] * 1000) | 0};`;
-    }
-    if (this._customMaskCache.has(key)) {
-      return this._customMaskCache.get(key);
-    }
-
-    const url = this._generateCustomShapeMask(customShape, edgeSoftness, maskRes);
-
-    // Limit cache size to 32 entries
-    if (this._customMaskCache.size >= 32) {
-      const firstKey = this._customMaskCache.keys().next().value;
-      this._customMaskCache.delete(firstKey);
-    }
-    this._customMaskCache.set(key, url);
-    return url;
-  }
-
-  /**
-   * Render a custom shape mask to a canvas and return a data URL.
-   * For each pixel, computes the distance from center as a fraction of the
-   * shape boundary radius at that angle, then applies a smooth fade zone
-   * at the boundary controlled by edge_softness.
-   *
-   * @param {Array} customShape - sorted [angle°, radius 0-1] pairs
-   * @param {number} edgeSoftness - 0-1: how wide the edge fade zone is
-   * @returns {string} data URL for use as CSS mask-image
-   */
-  _generateCustomShapeMask(customShape, edgeSoftness, maskRes) {
-    const size = maskRes || 256;
-    const canvas = document.createElement('canvas');
-    canvas.width = size;
-    canvas.height = size;
-    const ctx = canvas.getContext('2d');
-
-    const sorted = [...customShape].sort((a, b) => a[0] - b[0]);
-    const cx = size / 2;
-    const maxR = size / 2;
-
-    // Pre-compute shape radii every 1° for faster per-pixel lookup
-    const radiusLut = new Float32Array(360);
-    for (let a = 0; a < 360; a++) {
-      radiusLut[a] = this._interpolateCustomRadius(sorted, a) * maxR;
-    }
-
-    // Fade zone: edge_softness controls what fraction of the local radius is transition
-    // 0.1 = very tight edge, 1.0 = fade starts from center
-    const fadeRatio = Math.max(0.02, edgeSoftness * 0.6);
-
-    const imgData = ctx.createImageData(size, size);
-    const data = imgData.data;
-
-    for (let py = 0; py < size; py++) {
-      for (let px = 0; px < size; px++) {
-        const dx = px - cx;
-        const dy = py - cx;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-
-        // Angle: 0° = down (+y), 90° = right (+x), clockwise
-        // atan2(dx, dy) gives angle from +y axis (down), clockwise
-        let angleDeg = Math.atan2(dx, dy) * 180 / Math.PI;
-        if (angleDeg < 0) angleDeg += 360;
-
-        // Look up shape boundary radius (linear interpolation between 1° steps)
-        const aFloor = Math.floor(angleDeg) % 360;
-        const aCeil = (aFloor + 1) % 360;
-        const aFrac = angleDeg - Math.floor(angleDeg);
-        const shapeR = radiusLut[aFloor] * (1 - aFrac) + radiusLut[aCeil] * aFrac;
-
-        // Fade zone width proportional to shape radius at this angle
-        const fadeWidth = shapeR * fadeRatio;
-
-        let alpha;
-        if (fadeWidth < 0.5) {
-          // Essentially no softness — hard edge
-          alpha = dist <= shapeR ? 255 : 0;
-        } else {
-          // Solid interior, smooth fade at boundary, transparent exterior
-          const innerR = shapeR - fadeWidth;
-          const outerR = shapeR + fadeWidth * 0.3; // slight overshoot for very soft look
-
-          if (dist <= innerR) {
-            alpha = 255;
-          } else if (dist >= outerR) {
-            alpha = 0;
-          } else {
-            // Smoothstep (hermite) for organic falloff
-            const t = (dist - innerR) / (outerR - innerR);
-            const s = t * t * (3 - 2 * t);
-            alpha = Math.round(255 * (1 - s));
-          }
-        }
-
-        const idx = (py * size + px) * 4;
-        data[idx] = 255;
-        data[idx + 1] = 255;
-        data[idx + 2] = 255;
-        data[idx + 3] = alpha; // alpha channel controls mask visibility
-      }
-    }
-
-    ctx.putImageData(imgData, 0, 0);
-    return canvas.toDataURL('image/png');
-  }
-
-  /**
-   * Test whether a ray from (ox,oy) toward (px,py) is blocked by segment (ax,ay)-(bx,by)
-   * before reaching the target pixel. Uses parametric ray-segment intersection.
-   * Returns true if the segment blocks the line of sight.
-   */
-  _isRayBlockedBySegment(ox, oy, px, py, ax, ay, bx, by) {
-    const dx = px - ox;
-    const dy = py - oy;
-    const ex = bx - ax;
-    const ey = by - ay;
-
-    const denom = dx * ey - dy * ex;
-    if (Math.abs(denom) < 1e-10) return false; // parallel
-
-    const t = ((ax - ox) * ey - (ay - oy) * ex) / denom; // ray parameter
-    const u = ((ax - ox) * dy - (ay - oy) * dx) / denom; // segment parameter
-
-    // t in (0,1): hit is between light and pixel
-    // u in [0,1]: hit is on the wall segment
-    return t > 0.005 && t < 0.995 && u >= 0 && u <= 1;
-  }
-
-  /**
-   * Get a cached wall shadow mask for a specific light + wall configuration.
-   * The mask is white where the light is visible, transparent where walls cast shadows.
-   *
-   * @param {Array} wallSegments - wall segments in mask pixel coordinates [{ax,ay,bx,by}]
-   * @param {number} lightX - light x position in mask pixels
-   * @param {number} lightY - light y position in mask pixels
-   * @param {number} maskSize - mask resolution (pixels)
-   * @param {string} cacheExtra - additional cache key component (e.g., glow element size)
-   * @returns {string} data URL for CSS mask-image
-   */
-  _getWallShadowMaskUrl(wallSegments, lightX, lightY, maskSize, cacheExtra) {
-    if (!this._wallMaskCache) this._wallMaskCache = new Map();
-
-    // Build cache key with integer-rounded coordinates to improve hit rate
-    // while maintaining sufficient precision for visual quality
-    let key = `${lightX | 0},${lightY | 0}:${maskSize}:`;
-    for (let i = 0; i < wallSegments.length; i++) {
-      const s = wallSegments[i];
-      key += `${s.ax | 0},${s.ay | 0},${s.bx | 0},${s.by | 0}|`;
-    }
-    if (cacheExtra) key += cacheExtra;
-
-    if (this._wallMaskCache.has(key)) {
-      return this._wallMaskCache.get(key);
-    }
-
-    const url = this._generateWallShadowMask(wallSegments, lightX, lightY, maskSize);
-
-    if (this._wallMaskCache.size >= 64) {
-      const firstKey = this._wallMaskCache.keys().next().value;
-      this._wallMaskCache.delete(firstKey);
-    }
-    this._wallMaskCache.set(key, url);
-    return url;
-  }
-
-  /**
-   * Generate a wall shadow mask using polygon-based shadow casting.
-   * For each wall segment, computes a shadow trapezoid extending away from
-   * the light and fills it using Canvas 2D's GPU-accelerated, anti-aliased
-   * path rendering. The glow element's own blur filter provides natural
-   * penumbra, so no additional blur pass is needed on the mask.
-   */
-  _generateWallShadowMask(wallSegments, lightX, lightY, maskSize) {
-    const canvas = document.createElement('canvas');
-    canvas.width = maskSize;
-    canvas.height = maskSize;
-    const ctx = canvas.getContext('2d');
-
-    // Start fully lit (white opaque)
-    ctx.fillStyle = 'white';
-    ctx.fillRect(0, 0, maskSize, maskSize);
-
-    // Draw shadow polygons: erase where walls block line-of-sight
-    // destination-out compositing removes destination pixels under the filled shape
-    ctx.globalCompositeOperation = 'destination-out';
-    ctx.fillStyle = 'white';
-
-    // Extend shadow rays well beyond the mask boundary
-    const extend = maskSize * 3;
-
-    for (let i = 0; i < wallSegments.length; i++) {
-      const s = wallSegments[i];
-      const ax = s.ax, ay = s.ay, bx = s.bx, by = s.by;
-
-      // Direction vectors from light to each wall endpoint
-      const dax = ax - lightX, day = ay - lightY;
-      const dbx = bx - lightX, dby = by - lightY;
-      const daLen = Math.sqrt(dax * dax + day * day);
-      const dbLen = Math.sqrt(dbx * dbx + dby * dby);
-
-      // Skip degenerate walls where an endpoint is on the light
-      if (daLen < 0.5 || dbLen < 0.5) continue;
-
-      // Extend endpoints away from light to form the far edge of the shadow
-      const ax2 = ax + (dax / daLen) * extend;
-      const ay2 = ay + (day / daLen) * extend;
-      const bx2 = bx + (dbx / dbLen) * extend;
-      const by2 = by + (dby / dbLen) * extend;
-
-      // Shadow trapezoid: wall edge → extended shadow boundary
-      // Canvas 2D automatically anti-aliases these edges
-      ctx.beginPath();
-      ctx.moveTo(ax, ay);
-      ctx.lineTo(ax2, ay2);
-      ctx.lineTo(bx2, by2);
-      ctx.lineTo(bx, by);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    return canvas.toDataURL('image/png');
-  }
-
-  /**
-   * Convert wall segments from canvas percentage coordinates to mask pixel coordinates,
-   * relative to a glow element's local coordinate space.
-   *
-   * @param {Array} walls - [{x1,y1,x2,y2}] in canvas %
-   * @param {number} lightXPct - light x position in canvas %
-   * @param {number} lightYPct - light y position in canvas %
-   * @param {number} glowWPx - glow element width in px
-   * @param {number} glowHPx - glow element height in px
-   * @param {number} canvasWPx - canvas width in px
-   * @param {number} canvasHPx - canvas height in px
-   * @param {number} maskSize - mask resolution
-   * @param {number} lightMaskX - light x in mask pixels
-   * @param {number} lightMaskY - light y in mask pixels
-   * @returns {Array} [{ax,ay,bx,by}] in mask pixel coordinates
-   */
-  _convertWallsToMaskCoords(walls, lightXPct, lightYPct, glowWPx, glowHPx, canvasWPx, canvasHPx, maskSize, lightMaskX, lightMaskY, glowRotationDeg) {
-    const result = [];
-    // When the glow element has CSS rotation, the mask rotates with it.
-    // Counter-rotate wall coordinates by -direction so shadows stay fixed in canvas space.
-    const needsRotation = glowRotationDeg && glowRotationDeg !== 0;
-    const rad = needsRotation ? -glowRotationDeg * Math.PI / 180 : 0;
-    const cosR = needsRotation ? Math.cos(rad) : 1;
-    const sinR = needsRotation ? Math.sin(rad) : 0;
-    for (const w of walls) {
-      // Wall endpoint in canvas pixels, relative to light
-      let relX1 = (w.x1 - lightXPct) / 100 * canvasWPx;
-      let relY1 = (w.y1 - lightYPct) / 100 * canvasHPx;
-      let relX2 = (w.x2 - lightXPct) / 100 * canvasWPx;
-      let relY2 = (w.y2 - lightYPct) / 100 * canvasHPx;
-
-      // Counter-rotate wall positions into the glow element's local (pre-rotation) space
-      if (needsRotation) {
-        const rx1 = relX1 * cosR - relY1 * sinR;
-        const ry1 = relX1 * sinR + relY1 * cosR;
-        const rx2 = relX2 * cosR - relY2 * sinR;
-        const ry2 = relX2 * sinR + relY2 * cosR;
-        relX1 = rx1; relY1 = ry1;
-        relX2 = rx2; relY2 = ry2;
-      }
-
-      // Convert to mask pixel coordinates
-      const ax = lightMaskX + relX1 / glowWPx * maskSize;
-      const ay = lightMaskY + relY1 / glowHPx * maskSize;
-      const bx = lightMaskX + relX2 / glowWPx * maskSize;
-      const by = lightMaskY + relY2 / glowHPx * maskSize;
-
-      result.push({ ax, ay, bx, by });
-    }
-    return result;
-  }
-
   /** Normalize per-entity glow overrides. Each value is a partial glow config. */
   _normalizeGlowOverrides(obj) {
     const result = {};
@@ -2181,6 +1867,7 @@ class SpatialLightColorCard extends HTMLElement {
       const oWid = this._normalizeGlowLength(val.width, null);
       if (val.width != null && oWid !== null) o.width = oWid;
       if (val.intensity != null && Number.isFinite(Number(val.intensity))) o.intensity = Math.max(0, Math.min(1, Number(val.intensity)));
+      // blur and edge_softness: accepted, no effect (see _normalizeGlowConfig).
       if (val.blur != null && Number.isFinite(Number(val.blur)) && Number(val.blur) >= 0) o.blur = Number(val.blur);
       if (val.offset_x != null && Number.isFinite(Number(val.offset_x))) o.offset_x = Number(val.offset_x);
       if (val.offset_y != null && Number.isFinite(Number(val.offset_y))) o.offset_y = Number(val.offset_y);
@@ -2357,9 +2044,13 @@ class SpatialLightColorCard extends HTMLElement {
   /**
    * Normalize the `light_field` block — the shared-canvas renderer that
    * diffuses each light's colour across the plan, merges overlapping lights
-   * additively, and casts hard shadows from `glow_walls`.
+   * additively, and casts hard shadows from `glow_walls`. It is the card's
+   * only renderer of projected light.
    *
    * `light_field: true` is accepted as shorthand for `{enabled: true}`.
+   * `enabled` no longer picks a renderer: true turns projection on for every
+   * light without an authored `enabled` of its own (see _lightProjects), and
+   * false or absent leaves that to `glow.enabled` and the overrides.
    */
   _normalizeLightField(obj) {
     const defaults = {
@@ -2434,46 +2125,128 @@ class SpatialLightColorCard extends HTMLElement {
   }
 
   /**
-   * True when the shared-canvas light field owns the diffusion for this card.
-   * While true the per-light `.light-glow` divs are not emitted and
-   * `_updateAllGlows` short-circuits, so exactly one renderer is ever live.
-   */
-  /**
-   * WHICH RENDERER owns diffusion -- deliberately NOT "is light projected".
+   * Does this light project onto the plan? The ONE answer: `_renderLightField`
+   * asks it per light, `_renderLightsHTML` per marker for the halo gate, and
+   * `_anyLightProjects` asks it of every entity on the card for `_fieldActive`
+   * (the last two only when `light_field.enabled: true` has not already
+   * answered for the card).
    *
-   * It is read at eight sites (the canvas markup, the `.light-glow` and
-   * `.light-halo` gating, `_updateAllGlows`' short-circuit, the blend tokens,
-   * the wall editor) and every one of them means "the field is the painter".
-   * Adding the master switch here would swap renderers per light and strip the
-   * blend mode from a walls-only canvas, instead of stopping the thing that is
-   * painting. The projection gate lives in `_renderLightField`'s entity loop.
+   * An AUTHORED `enabled` wins -- the card's `glow.enabled`, or a per-entity
+   * override's, as `_getGlowConfig` merges them (`enabled_set` says it was
+   * written). With none, `light_field.enabled: true` turns projection on: the
+   * documented `light_field: true` one-liner, which diffuses every light
+   * nobody configured. Otherwise the light stays dark, so a card that never
+   * asked for projected light gets none.
+   *
+   * With `light_field.enabled: true` this is exactly the gate the field always
+   * had -- skip only an authored false. What it adds is the rest of what the
+   * per-light element renderer used to paint before v1.58.0 removed it:
+   * `glow.enabled: true` on its own, and an override-only
+   * `{light.x: {enabled: true}}`, which lights that one light alone.
+   */
+  _lightProjects(entityId, gc) {
+    const g = gc === undefined ? this._getGlowConfig(entityId) : gc;
+    if (g && g.enabled_set) return g.enabled === true;
+    const lf = this._config && this._config.light_field;
+    return !!(lf && lf.enabled === true);
+  }
+
+  /**
+   * Does any light on this card project? `light_field.enabled: true` answers
+   * yes outright; otherwise `_lightProjects` is asked of each entity the
+   * field loop walks (`_config.entities`), so the card-level answer and the
+   * per-light one cannot disagree.
+   *
+   * The short-circuit keeps v1.57.0's answer for `light_field.enabled: true`
+   * (its `_fieldActive` read only that flag): such a card keeps its canvas
+   * even when every light turns out dark (a card-level `glow.enabled: false`,
+   * every light overridden off), and the loop paints nothing. Without the
+   * flag the answer is exact: `glow.enabled: true` with every light
+   * overridden off, or an `enabled: true` override for an entity that is not
+   * on the card, projects nothing, so it gets no canvas and keeps its
+   * `.light-halo` markers. Config only, never state: which lights are on is
+   * the loop's question, and the markup must not depend on it.
+   *
+   * `_fieldActive` reads it, and that getter runs at several sites per update
+   * (once per marker in `_renderLightsHTML`), so the answer is memoized on the
+   * identities of `_config`, `light_field`, `glow`, `glow_overrides` and
+   * `entities`. setConfig builds all five afresh; the card's own add and
+   * remove replace `entities` with a new array; nothing on the card edits
+   * the others in place -- the editor writes its own copy and comes back
+   * through setConfig.
+   */
+  _anyLightProjects() {
+    const c = this._config;
+    if (!c) return false;
+    const lf = c.light_field, g = c.glow, ov = c.glow_overrides, ents = c.entities;
+    const m = this._projectsMemo;
+    if (m && m.c === c && m.lf === lf && m.g === g && m.ov === ov && m.ents === ents) return m.any;
+    let any = !!(lf && lf.enabled === true);
+    if (!any && Array.isArray(ents)) {
+      // Nothing authored `enabled: true` anywhere -> every light falls to
+      // `_lightProjects`' last line and stays dark; skip the per-light walk.
+      let authoredOn = !!(g && g.enabled === true);
+      if (!authoredOn && ov && typeof ov === 'object') {
+        for (const id of Object.keys(ov)) {
+          if (ov[id] && ov[id].enabled === true) { authoredOn = true; break; }
+        }
+      }
+      if (authoredOn) any = ents.some((id) => this._lightProjects(id));
+    }
+    this._projectsMemo = { c, lf, g, ov, ents, any };
+    return any;
+  }
+
+  /**
+   * The field is the painter: some light on this card can project, there is
+   * a 2D canvas, and the field has not failed. It is the card's only renderer
+   * of projected light, so false means NO projected light at all -- markers
+   * only, with a `.light-halo` on every icon-only / minimal-ui marker. True
+   * takes the halo off each marker the field paints (every one under
+   * `light_field.enabled: true`, otherwise those `_lightProjects` says yes
+   * to; see `_renderLightsHTML`).
+   *
+   * Read by the canvas markup (`_fieldCanvasNeeded`), the `.light-halo`
+   * gating, the blend tokens, the wall editor and `_renderLightField`'s
+   * walls-only branch, and every one of them means "the field is the painter".
+   * It deliberately answers for the CARD, not per light: which lights project
+   * is `_lightProjects`, in `_renderLightField`'s entity loop (and in the halo
+   * gate). Folding the
+   * master switch in here would strip the blend mode from a walls-only canvas
+   * instead of stopping the thing that paints.
+   *
+   * For every config with `light_field.enabled: true` it is the v1.57.0 getter
+   * exactly, and it calls `_canvas2dOk` in the same cases.
    */
   get _fieldActive() {
-    return !!(this._config && this._config.light_field && this._config.light_field.enabled
-      && !this._fieldFailed
+    return !!(this._config && !this._fieldFailed
+      && this._anyLightProjects()
       && SpatialLightColorCard._canvas2dOk());
   }
 
   /**
    * The canvas is also needed while drawing walls, so the user can see the
-   * geometry they are placing even with diffusion switched off.
+   * geometry they are placing even with no light projected.
    */
   get _fieldCanvasNeeded() {
     if (this._fieldActive) return true;
     if (!SpatialLightColorCard._canvas2dOk()) return false;
     // Also needed while drawing walls, so the user can see the geometry they
-    // are placing even with diffusion switched off...
+    // are placing even with no light projected...
     if (this._wallEditMode) return true;
-    // ...and for `show_walls: always` with the LEGACY glow renderer, which has
-    // no canvas of its own. Without this, a user who drew walls on the legacy
-    // renderer had no way to see them outside edit mode at all, which reads as
-    // "the walls disappeared".
+    // ...and for `show_walls: always` on a card that projects no light, which
+    // otherwise has no canvas at all. Without this, such a user had no way to
+    // see their walls outside edit mode, which reads as "the walls
+    // disappeared".
     const lf = this._config && this._config.light_field;
     return !!(lf && lf.show_walls === 'always'
       && Array.isArray(this._config.glow_walls) && this._config.glow_walls.length);
   }
 
-  /** Memoized feature test — a card in a context without 2D canvas falls back. */
+  /**
+   * Memoized feature test. A card in a context without 2D canvas projects no
+   * light: markers only (halos in icon-only / minimal-ui mode).
+   */
   static _canvas2dOk() {
     if (SpatialLightColorCard._canvas2dSupported === undefined) {
       try {
@@ -2496,17 +2269,17 @@ class SpatialLightColorCard extends HTMLElement {
     // per-frame call, so it keeps returning the config object by reference.
     if (!rot) return merged;
     // Emission turns with the plan, applied HERE rather than at each consumer:
-    // one place means the legacy glow, the light field and the wall editor
-    // cannot disagree about which way a light faces, and it also covers the
+    // one place means the light field and the wall editor cannot disagree
+    // about which way a light faces, and it also covers the
     // defaults _normalizeGlowConfig filled in -- `glow: {enabled: true}` has
     // no `direction` key of its own, and it is the commonest glow config
     // there is.
     //
-    // `direction` shares a sign with the plan turn: CSS rotate() is clockwise
-    // on screen (measured -- direction 90 points LEFT, not right as the
-    // config comment claims) and so is the turn. The offsets are applied
-    // OUTSIDE that rotate in the transform list, so they live in plan axes and
-    // turn as a displacement rather than an angle.
+    // `direction` shares a sign with the plan turn: the field turns a shape
+    // clockwise on screen (measured -- direction 90 points LEFT, not right as
+    // the config comment claims) and so is the turn. The offsets are added in
+    // screen axes after the light is placed, not in its rotated frame, so
+    // they live in plan axes and turn as a displacement rather than an angle.
     const off = SpatialLightColorCard.rotateVector(merged.offset_x, merged.offset_y, rot);
     return {
       ...merged,
@@ -2655,7 +2428,7 @@ class SpatialLightColorCard extends HTMLElement {
    * `rgb_color` is built from -- brightness is its own axis on the light, and
    * folding it into the colour would dim twice on an rgb bulb AND walk the
    * colour toward black as each dimmed value round-tripped through hass and
-   * was dimmed again. The two renderers apply `_brightnessRatio` themselves
+   * was dimmed again. The light field applies `_brightnessRatio` itself
    * for the same reason.
    */
   static dimPreviewRGB(rgb, brightness) {
@@ -4710,7 +4483,7 @@ class SpatialLightColorCard extends HTMLElement {
    * observation — and the latter matters: `observe()` delivers an initial
    * notification, which is what paints the field once the canvas first gets a
    * box, so churning the observer on every render would fire a redundant full
-   * glow+field recompute each time.
+   * field recompute each time.
    */
   _installCanvasObserver() {
     const canvas = this._els ? this._els.canvas : null;
@@ -4740,8 +4513,8 @@ class SpatialLightColorCard extends HTMLElement {
       this._syncRooms();
       this._placeFloatingControls();
       // This observer's first notification, for the very box a full repaint
-      // has already painted (see _noteCanvasRepaint): the glows and the field
-      // are current, and redoing them was a second full field draw on every
+      // has already painted (see _noteCanvasRepaint): the field is current,
+      // and redoing it was a second full field draw on every
       // load, move and attached re-render. Not a leading edge either --
       // nothing was recomputed -- so a real resize inside the next 250ms
       // still paints at once rather than on the 150ms trailing timer.
@@ -4758,13 +4531,13 @@ class SpatialLightColorCard extends HTMLElement {
       }
       // Leading + trailing debounce. The leading call keeps the initial
       // layout flush instant (this observer is what renders walls on first
-      // paint); during a continuous window resize the per-frame size
-      // changes miss every mask cache, so intermediate frames coalesce
-      // into one trailing recompute at the settled size.
+      // paint); during a continuous window resize the per-frame sizes miss
+      // the field's occluder and polygon caches (both keyed on the box), so
+      // intermediate frames coalesce into one trailing redraw at the settled
+      // size.
       const now = Date.now();
       if (!this._glowResizeLast || now - this._glowResizeLast > 250) {
         this._glowResizeLast = now;
-        this._updateAllGlows();
         // Geometry changed, so every cached occluder set and polygon is
         // stale — force past the coalescing guard.
         this._requestLightFieldDraw();
@@ -4774,7 +4547,6 @@ class SpatialLightColorCard extends HTMLElement {
       if (this._glowResizeTimer) clearTimeout(this._glowResizeTimer);
       this._glowResizeTimer = setTimeout(() => {
         this._glowResizeTimer = null;
-        this._updateAllGlows();
         this._requestLightFieldDraw();
       }, 150);
     });
@@ -4786,8 +4558,8 @@ class SpatialLightColorCard extends HTMLElement {
    * Note the canvas box as a full repaint finds it -- the connect's
    * `_repaintCanvasLayers`, an attached `_renderAll` -- with the number of the
    * last field draw. Each repaint is followed by a fresh observer's first
-   * notification, which used to redo the glows and the field for the same
-   * box: two field draws per load, per move and per attached re-render.
+   * notification, which used to redo the field for the same box: two field
+   * draws per load, per move and per attached re-render.
    */
   _noteCanvasRepaint() {
     const canvas = this._els && this._els.canvas;
@@ -4808,12 +4580,11 @@ class SpatialLightColorCard extends HTMLElement {
    * Anything else -- no note, a replaced element, a draw not yet run or made
    * for another box -- is the full pass too, as before.
    *
-   * Legacy glows are noted as well whenever the field canvas exists for the
-   * walls (`show_walls: 'always'`, or wall mode). The `_updateAllGlows` the
-   * skip drops then repeats the one the noted repaint ran at the same box:
-   * the values are identical, but `_updateGlow` runs once after a mount
-   * instead of twice, so the ORDER of the declarations in each
-   * `.light-glow`'s style.cssText differs from before.
+   * A card that projects no light is noted only while the field canvas exists
+   * for its walls (`show_walls: 'always'`, or wall mode), and the skip then
+   * drops a walls-only redraw of a box already drawn. With no canvas there is
+   * no note, so every notification takes the full pass, whose
+   * `_requestLightFieldDraw` returns at once.
    */
   _takeCanvasRepaint() {
     const p = this._canvasRepainted;
@@ -4834,8 +4605,8 @@ class SpatialLightColorCard extends HTMLElement {
    * detached card.
    *
    * Only a DETACHED card holds. A card in a hidden tab is still on the page
-   * and applies every update exactly as it always did -- markers, glows, and
-   * a field draw request whose timeout backstop runs it without a frame -- so
+   * and applies every update exactly as it always did -- markers, and a
+   * field draw request whose timeout backstop runs it without a frame -- so
    * whatever reads the page while it is hidden finds current state.
    *
    * While the card is detached, `_hass` still becomes the newest object, so
@@ -4898,13 +4669,12 @@ class SpatialLightColorCard extends HTMLElement {
    *
    * Every call inside is coalesced or idempotent: `_requestLightFieldDraw`
    * returns immediately while a frame or its timeout backstop is pending,
-   * `_requestWallEditorDraw` returns unless wall mode is armed and guards on
-   * its own pending frame, and `_updateAllGlows` is a full resync from
-   * current state. So running it on a connect that is immediately followed by
-   * `_renderAll` (the hello-handshake path) costs one no-op.
+   * and `_requestWallEditorDraw` returns unless wall mode is armed and guards
+   * on its own pending frame. So running it on a connect that is immediately
+   * followed by `_renderAll` (the hello-handshake path) costs one no-op.
    *
    * Guarded on `_els.canvas`: before the first `_renderAll` there is no DOM
-   * to paint, and `_updateAllGlows` would dereference a null `_config`.
+   * to paint.
    */
   _repaintCanvasLayers() {
     if (!this._config || !this._hass) return;
@@ -4917,7 +4687,6 @@ class SpatialLightColorCard extends HTMLElement {
     // against it.
     this._syncRooms();
     this._placeFloatingControls();
-    this._updateAllGlows();
     this._requestLightFieldDraw();
     this._requestWallEditorDraw();
   }
@@ -5123,8 +4892,8 @@ class SpatialLightColorCard extends HTMLElement {
          unchanged. Standard mode keeps its background-color fade, which there
          is the light's own colour changing, not the selection. */
       .light.icon-only::before, .light.minimal-ui::before { transition: none; }
-      /* The dim/desaturate tokens land HERE, on the marker body, the glow, the
-         halo and the icon -- deliberately not on .light-label or
+      /* The dim/desaturate tokens land HERE, on the marker body, the halo and
+         the icon -- deliberately not on .light-label or
          .light-status-badge, which must stay legible whatever the lamp is
          doing.
          Opacity is safe to set on the icon; 'filter' is NOT. At two classes
@@ -5135,14 +4904,12 @@ class SpatialLightColorCard extends HTMLElement {
          The icons therefore dim by opacity and keep their filter and stroke. */
       .light::before,
       .light::after,
-      .light > .light-glow,
       .light > .light-halo,
       .light > .light-icon {
         opacity: var(--light-dim, 1);
       }
       .light::before,
       .light::after,
-      .light > .light-glow,
       .light > .light-halo {
         filter: var(--light-desat, none);
       }
@@ -5279,26 +5046,6 @@ class SpatialLightColorCard extends HTMLElement {
         border-color: var(--accent-primary);
         background: color-mix(in srgb, var(--accent-primary) 8%, transparent);
         box-shadow: 0 0 10px color-mix(in srgb, var(--accent-primary) 45%, transparent), var(--light-shadow-baked, 0 0 8px var(--light-color, #ffa500));
-      }
-
-      /* Glow element — works in all display modes (cone, round, oval, beam, spotlight, bar) */
-      .light-glow {
-        position: absolute;
-        left: 50%;
-        top: 50%;
-        width: 60px;
-        height: 0;
-        transform-origin: 50% 0%;
-        pointer-events: none;
-        z-index: -1;
-        opacity: 0;
-        transition: opacity 400ms ease, height 400ms ease;
-      }
-      /* Reduce glow for unselected lights when a selection is active.
-         Note: the parent .light already gets brightness/saturate dimming,
-         so only add extra dimming on the glow itself for stronger visual separation. */
-      .canvas.has-selection .light:not(.selected) .light-glow {
-        opacity: 0.3 !important;
       }
 
       /* Colored halo for icon-only / minimal-ui modes. Replaces the
@@ -6801,14 +6548,6 @@ class SpatialLightColorCard extends HTMLElement {
         }
       }
 
-      // Add glow element when glow is enabled (works in all modes).
-      // The shared light-field canvas replaces these divs entirely when it is
-      // active, so exactly one renderer ever paints diffusion.
-      const entityGlow = this._getGlowConfig(entity_id);
-      const glowHtml = (entityGlow.enabled && !this._fieldActive)
-        ? '<div class="light-glow"></div>'
-        : '';
-
       // Halo element for icon-only / minimal-ui modes. Carries the colored
       // glow via `background-color` + `filter: blur` instead of routing
       // through `filter: drop-shadow(... var(--light-color) ...)` on the
@@ -6816,12 +6555,20 @@ class SpatialLightColorCard extends HTMLElement {
       // aggressively (the user-visible "rectangles restricting the
       // shadows"). A sibling div has its own bounds and uses `var()` only
       // in `background-color`, where mobile invalidates reliably.
-      // Gated on the light field the same way .light-glow is: the halo is the
-      // icon-only / minimal-ui colour carrier, i.e. a second projected-light
-      // source. Left ungated it paints inside .light's own stacking context
-      // (above the field canvas), so a light rendered both ways showed twice
-      // the glow and the halo escaped every wall.
-      const haloHtml = ((isIconOnly || isMinimalUI) && !this._fieldActive)
+      // Gated PER LIGHT on the light field: the halo is the icon-only /
+      // minimal-ui colour carrier, i.e. a second projected-light source. Left
+      // ungated it paints inside .light's own stacking context (above the
+      // field canvas), so a light rendered both ways showed twice the glow
+      // and the halo escaped every wall. So a light the field paints gets
+      // none, and every other light keeps it: a light overridden off on a
+      // card whose other lights project still shows its colour, as it did
+      // when that card used the per-light element renderer.
+      // `light_field.enabled: true` answers for every light at once, exactly
+      // as v1.57.0's `!_fieldActive` gate did (no halo anywhere while the
+      // field is live), so those cards build the same markup.
+      const lfOn = !!(this._config.light_field && this._config.light_field.enabled === true);
+      const haloHtml = ((isIconOnly || isMinimalUI)
+        && !(this._fieldActive && (lfOn || this._lightProjects(entity_id))))
         ? '<div class="light-halo" aria-hidden="true"></div>'
         : '';
 
@@ -6846,7 +6593,6 @@ class SpatialLightColorCard extends HTMLElement {
              aria-pressed="${isSelected}"
              aria-disabled="${isUnavailable ? 'true' : 'false'}">
           ${haloHtml}
-          ${glowHtml}
           ${iconData ? this._renderIcon(iconData) : ''}
           ${label ? `<div class="light-label">${this._escapeHtml(label)}</div>` : ''}
           ${unavailableBadge}
@@ -8122,7 +7868,6 @@ class SpatialLightColorCard extends HTMLElement {
           // the ha-icon iconset may have been buffering. Force a full refresh
           // of the canvas-y bits and icons so nothing is left stale.
           this._refreshEntityIcons();
-          this._updateAllGlows();
           // In full, as this draw always was: the field otherwise repaints only
           // what changed since its last draw, trusting the canvas to still hold
           // that draw, and a hidden period is where a platform may drop it or
@@ -13414,95 +13159,7 @@ class SpatialLightColorCard extends HTMLElement {
     this._hass.callService('light', 'turn_on', { entity_id: targets, color_temp_kelvin: k })
       .catch(err => console.warn('[spatial-light-card] light.turn_on (color_temp) failed:', err));
   }
-  /** ---------- Glow updates ---------- */
-
-  /**
-   * Build gradient stops based on falloff mode and optional custom stops.
-   * Returns a CSS gradient string fragment for rgba(r,g,b,...) stops.
-   */
-  _buildGlowGradientStops(r, g, b, falloff, customStops) {
-    // Custom stops take priority
-    if (customStops && customStops.length >= 2) {
-      return customStops.map(([pos, op]) =>
-        `rgba(${r},${g},${b},${op.toFixed(3)}) ${pos}%`
-      ).join(', ');
-    }
-
-    // Preset falloff curves
-    switch (falloff) {
-      case 'linear':
-        return [
-          `rgba(${r},${g},${b},0.8) 0%`,
-          `rgba(${r},${g},${b},0.4) 50%`,
-          `transparent 100%`,
-        ].join(', ');
-      case 'exponential':
-        return [
-          `rgba(${r},${g},${b},0.95) 0%`,
-          `rgba(${r},${g},${b},0.6) 15%`,
-          `rgba(${r},${g},${b},0.2) 40%`,
-          `rgba(${r},${g},${b},0.04) 70%`,
-          `transparent 100%`,
-        ].join(', ');
-      case 'sharp':
-        return [
-          `rgba(${r},${g},${b},1) 0%`,
-          `rgba(${r},${g},${b},0.8) 20%`,
-          `rgba(${r},${g},${b},0.15) 50%`,
-          `transparent 75%`,
-        ].join(', ');
-      case 'uniform':
-        // Solid fill — constant color everywhere. Edge softness is handled
-        // by the mask (custom shapes) or blur (other shapes).
-        return `rgba(${r},${g},${b},1) 0%, rgba(${r},${g},${b},1) 100%`;
-      default: // 'smooth'
-        return [
-          `rgba(${r},${g},${b},0.9) 0%`,
-          `rgba(${r},${g},${b},0.35) 30%`,
-          `rgba(${r},${g},${b},0.08) 65%`,
-          `transparent 100%`,
-        ].join(', ');
-    }
-  }
-
-  /**
-   * Apply edge softness masking to a glow element.
-   * Uses CSS mask-image gradients to feather the edges of directional shapes.
-   */
-  _applyEdgeSoftness(glowEl, gc, isDirectional) {
-    if (gc.edge_softness <= 0) {
-      glowEl.style.maskImage = '';
-      glowEl.style.webkitMaskImage = '';
-      glowEl.style.maskComposite = '';
-      glowEl.style.webkitMaskComposite = '';
-      return;
-    }
-
-    const s = gc.edge_softness;
-
-    if (isDirectional) {
-      // For directional shapes (cone, beam, spotlight, bar):
-      // Horizontal gradient mask fades left/right edges
-      const edgeFade = s * 30; // % from each edge that fades
-      const hMask = `linear-gradient(to right, transparent 0%, black ${edgeFade}%, black ${100 - edgeFade}%, transparent 100%)`;
-      // Vertical gradient mask fades the far end
-      const farFade = 100 - s * 25;
-      const vMask = `linear-gradient(to bottom, black 0%, black ${farFade}%, transparent 100%)`;
-      const combined = `${hMask}, ${vMask}`;
-      glowEl.style.maskImage = combined;
-      glowEl.style.webkitMaskImage = combined;
-      glowEl.style.maskComposite = 'intersect';
-      glowEl.style.webkitMaskComposite = 'source-in';
-    } else {
-      // For radial shapes (round, oval): strengthen edge fade via mask
-      const innerSolid = Math.max(5, 40 - s * 35);
-      const mask = `radial-gradient(ellipse at 50% 50%, black 0%, black ${innerSolid}%, transparent ${80 - s * 20}%)`;
-      glowEl.style.maskImage = mask;
-      glowEl.style.webkitMaskImage = mask;
-      glowEl.style.maskComposite = '';
-      glowEl.style.webkitMaskComposite = '';
-    }
-  }
+  /** ---------- Glow emission helpers ---------- */
 
   /**
    * How much light an ON entity is putting out, 0..1.
@@ -13510,7 +13167,8 @@ class SpatialLightColorCard extends HTMLElement {
    * ABSENT means FULL, not dark. A `color_mode: 'onoff'` bulb never reports a
    * brightness attribute, and neither do switches, binary sensors, scenes, or
    * integrations old enough to predate `supported_color_modes`. The rule used
-   * to be written per-DOMAIN at each renderer -- scenes and binaries got 255,
+   * to be written per-DOMAIN at each of the card's two renderers of the time
+   * -- scenes and binaries got 255,
    * lights got 0 -- so an on/off bulb projected a 5%-alpha, 10%-reach stub
    * while its marker sat fully lit. That is what "no projection of light"
    * looked like. The rule is about the ATTRIBUTE being missing, not about the
@@ -13528,9 +13186,9 @@ class SpatialLightColorCard extends HTMLElement {
    * geometry. Clamped, because an integration reporting 300 would overshoot
    * the authored glow length.
    *
-   * Callers must already have established the entity is ON -- both renderers
-   * bail earlier for anything off, and that is what stops this lighting up a
-   * dark plan.
+   * Callers must already have established the entity is ON -- the light
+   * field's loop skips anything off before it asks, and that is what stops
+   * this lighting up a dark plan.
    */
   /**
    * How much bigger or brighter this fixture is than the assumed 800 lm one.
@@ -13563,407 +13221,15 @@ class SpatialLightColorCard extends HTMLElement {
     return Math.max(0, Math.min(1, b / 255));
   }
 
-  /**
-   * Update the glow element for a single light based on entity state.
-   * Supports multiple glow shapes: cone, round, oval, beam, spotlight, bar.
-   * Each shape produces a different visual effect with configurable
-   * direction, size, intensity, edge softness, and gradient falloff.
-   */
-  _updateGlow(lightEl, entityId, state, canvasRect) {
-    const glowEl = lightEl.querySelector('.light-glow');
-    if (!glowEl) return;
-
-    const [domain] = entityId.split('.');
-    const isScene = domain === 'scene';
-    const isOn = state.state === 'on' || isScene;
-    if (!isOn) {
-      glowEl.style.opacity = '0';
-      glowEl.style.height = '0';
-      glowEl.style.width = '0';
-      return;
-    }
-
-    const gcRaw = this._getGlowConfig(entityId);
-    // Scaled into gc itself rather than at each use: `length` below derives
-    // from gc.length, and every shape case in the switch reads gc.width
-    // directly, so this is the one seam that reaches all of them.
-    const lumens = this._lumenScale(entityId);
-    // Percent sizes resolve to px here so every shape case below, and the wall
-    // mask geometry, keep working on plain numbers.
-    const gc = {
-      ...gcRaw,
-      width: this._resolveGlowLength(gcRaw.width, canvasRect) * lumens.size,
-      length: this._resolveGlowLength(gcRaw.length, canvasRect) * lumens.size,
-    };
-    // Absent brightness means full output; see _brightnessRatio.
-    const ratio = this._brightnessRatio(state.attributes);
-
-    // Determine the glow color
-    let rgb;
-    if (gc.color) {
-      rgb = this._parseColorToRGB(gc.color);
-    }
-    if (!rgb) {
-      const color = this._resolveEntityColor(entityId, true, state.attributes);
-      rgb = this._parseColorToRGB(color);
-    }
-    if (!rgb) {
-      rgb = { r: 255, g: 165, b: 0 }; // fallback orange
-    }
-
-    // Scale dimensions with brightness if configured
-    const length = gc.scale_with_brightness ? gc.length * Math.max(ratio, 0.1) : gc.length;
-    const opacity = Math.min(1,
-      (gc.scale_with_brightness ? gc.intensity * Math.max(ratio, 0.05) : gc.intensity) * lumens.flux);
-    const { r, g, b } = rgb;
-
-    // Reset shape-specific properties
-    glowEl.style.clipPath = '';
-    glowEl.style.borderRadius = '';
-
-    switch (gc.shape) {
-      case 'round': {
-        // Circular soft glow centered on the light
-        const size = gc.width;
-        const stops = this._buildGlowGradientStops(r, g, b, gc.falloff, gc.gradient_stops);
-        glowEl.style.width = `${size}px`;
-        glowEl.style.height = `${size}px`;
-        glowEl.style.transform = `translate(-50%, -50%) translateX(${gc.offset_x}px) translateY(${gc.offset_y}px)`;
-        glowEl.style.transformOrigin = '50% 50%';
-        glowEl.style.borderRadius = '50%';
-        glowEl.style.background = `radial-gradient(circle at 50% 50%, ${stops})`;
-        this._applyEdgeSoftness(glowEl, gc, false);
-        break;
-      }
-
-      case 'oval': {
-        // Elliptical glow, rotatable via direction
-        const stops = this._buildGlowGradientStops(r, g, b, gc.falloff, gc.gradient_stops);
-        glowEl.style.width = `${gc.width}px`;
-        glowEl.style.height = `${length}px`;
-        glowEl.style.transform = `translate(-50%, -50%) translateX(${gc.offset_x}px) translateY(${gc.offset_y}px) rotate(${gc.direction}deg)`;
-        glowEl.style.transformOrigin = '50% 50%';
-        glowEl.style.borderRadius = '50%';
-        glowEl.style.background = `radial-gradient(ellipse at 50% 50%, ${stops})`;
-        this._applyEdgeSoftness(glowEl, gc, false);
-        break;
-      }
-
-      case 'semicone': {
-        // Truncated cone — starts with a width at the origin instead of a point.
-        // start_width (0-1) controls how wide the near end is relative to the far end.
-        // 0 = same as cone (point), 0.5 = near end is half the far end width, 1 = bar-like.
-        const sw = gc.start_width > 0 ? gc.start_width : 0.35; // default for semicone shape
-        // Near-end inset: interpolate between cone's topInset (sw=0) and 0% full width (sw=1)
-        const coneTopInset = 50 - (50 / gc.spread);
-        const nearInset = coneTopInset * (1 - sw);
-        glowEl.style.clipPath = `polygon(${nearInset}% 0%, ${100 - nearInset}% 0%, 100% 100%, 0% 100%)`;
-        const stops = this._buildGlowGradientStops(r, g, b, gc.falloff, gc.gradient_stops);
-        glowEl.style.width = `${gc.width}px`;
-        glowEl.style.height = `${length}px`;
-        glowEl.style.transform = `translateX(-50%) translateY(${gc.offset_y}px) translateX(${gc.offset_x}px) rotate(${gc.direction}deg)`;
-        glowEl.style.transformOrigin = '50% 0%';
-        // Use an ellipse gradient that's wider at origin to fill the truncated top
-        const gradEllipseW = 50 + sw * 40; // wider ellipse for wider start
-        glowEl.style.background = `radial-gradient(${gradEllipseW}% 70% at 50% 0%, ${stops})`;
-        this._applyEdgeSoftness(glowEl, gc, true);
-        break;
-      }
-
-      case 'beam': {
-        // Narrow directional beam — like cone but with minimal spread
-        const effectiveSpread = Math.min(gc.spread, 1.15);
-        const topInset = 50 - (50 / effectiveSpread);
-        glowEl.style.clipPath = `polygon(${topInset}% 0%, ${100 - topInset}% 0%, 100% 100%, 0% 100%)`;
-        const stops = this._buildGlowGradientStops(r, g, b, gc.falloff, gc.gradient_stops);
-        glowEl.style.width = `${gc.width}px`;
-        glowEl.style.height = `${length}px`;
-        glowEl.style.transform = `translateX(-50%) translateY(${gc.offset_y}px) translateX(${gc.offset_x}px) rotate(${gc.direction}deg)`;
-        glowEl.style.transformOrigin = '50% 0%';
-        glowEl.style.background = `radial-gradient(ellipse at 50% 0%, ${stops})`;
-        this._applyEdgeSoftness(glowEl, gc, true);
-        break;
-      }
-
-      case 'spotlight': {
-        // Wide spotlight cone with inherently soft edges
-        const effectiveSpread = Math.max(gc.spread, 2.0);
-        const topInset = 50 - (50 / effectiveSpread);
-        glowEl.style.clipPath = `polygon(${topInset}% 0%, ${100 - topInset}% 0%, 100% 100%, 0% 100%)`;
-        // Spotlight uses a softer gradient with wider falloff
-        const spotStops = gc.gradient_stops
-          ? this._buildGlowGradientStops(r, g, b, gc.falloff, gc.gradient_stops)
-          : [
-              `rgba(${r},${g},${b},0.85) 0%`,
-              `rgba(${r},${g},${b},0.45) 20%`,
-              `rgba(${r},${g},${b},0.15) 50%`,
-              `rgba(${r},${g},${b},0.04) 75%`,
-              `transparent 100%`,
-            ].join(', ');
-        glowEl.style.width = `${gc.width}px`;
-        glowEl.style.height = `${length}px`;
-        glowEl.style.transform = `translateX(-50%) translateY(${gc.offset_y}px) translateX(${gc.offset_x}px) rotate(${gc.direction}deg)`;
-        glowEl.style.transformOrigin = '50% 0%';
-        glowEl.style.background = `radial-gradient(ellipse at 50% 0%, ${spotStops})`;
-        // Spotlights always have some edge softness
-        const spotGc = gc.edge_softness > 0 ? gc : { ...gc, edge_softness: Math.max(gc.edge_softness, 0.3) };
-        this._applyEdgeSoftness(glowEl, spotGc, true);
-        break;
-      }
-
-      case 'bar': {
-        // Rectangular bar glow (no clip-path trapezoid, straight sides)
-        const stops = this._buildGlowGradientStops(r, g, b, gc.falloff, gc.gradient_stops);
-        glowEl.style.width = `${gc.width}px`;
-        glowEl.style.height = `${length}px`;
-        glowEl.style.transform = `translateX(-50%) translateY(${gc.offset_y}px) translateX(${gc.offset_x}px) rotate(${gc.direction}deg)`;
-        glowEl.style.transformOrigin = '50% 0%';
-        // Linear gradient from origin to far end
-        glowEl.style.background = `linear-gradient(to bottom, ${stops})`;
-        this._applyEdgeSoftness(glowEl, gc, true);
-        break;
-      }
-
-      case 'custom': {
-        // Polar-coordinate custom shape. The user defines [angle°, radius 0-1]
-        // points and the shape is smoothly interpolated between them.
-        // Falls back to round if custom_shape is not defined or has < 3 points.
-        if (!gc.custom_shape || gc.custom_shape.length < 3) {
-          // Fallback: treat as round
-          const size = gc.width;
-          const fbStops = this._buildGlowGradientStops(r, g, b, gc.falloff, gc.gradient_stops);
-          glowEl.style.width = `${size}px`;
-          glowEl.style.height = `${size}px`;
-          glowEl.style.transform = `translate(-50%, -50%) translateX(${gc.offset_x}px) translateY(${gc.offset_y}px) rotate(${gc.direction}deg)`;
-          glowEl.style.transformOrigin = '50% 50%';
-          glowEl.style.borderRadius = '50%';
-          glowEl.style.background = `radial-gradient(circle at 50% 50%, ${fbStops})`;
-          this._applyEdgeSoftness(glowEl, gc, false);
-          break;
-        }
-
-        const size = gc.width;
-        const stops = this._buildGlowGradientStops(r, g, b, gc.falloff, gc.gradient_stops);
-        glowEl.style.width = `${size}px`;
-        glowEl.style.height = `${size}px`;
-        glowEl.style.transform = `translate(-50%, -50%) translateX(${gc.offset_x}px) translateY(${gc.offset_y}px) rotate(${gc.direction}deg)`;
-        glowEl.style.transformOrigin = '50% 50%';
-        glowEl.style.background = `radial-gradient(circle at 50% 50%, ${stops})`;
-
-        if (gc.edge_softness > 0) {
-          // Canvas-generated mask: shape-following soft edges with smooth falloff.
-          // The mask defines a solid interior and gradual fade at the shape boundary.
-          // This replaces clip-path to avoid hard/sharp polygon edges.
-          const maskUrl = this._getCustomShapeMaskUrl(gc.custom_shape, gc.edge_softness, size);
-          glowEl.style.clipPath = '';
-          glowEl.style.maskImage = `url(${maskUrl})`;
-          glowEl.style.webkitMaskImage = `url(${maskUrl})`;
-          glowEl.style.maskSize = '100% 100%';
-          glowEl.style.webkitMaskSize = '100% 100%';
-          glowEl.style.maskComposite = '';
-          glowEl.style.webkitMaskComposite = '';
-        } else {
-          // Hard edges via clip-path polygon (more efficient, no canvas needed)
-          const polyPoints = this._buildCustomShapePolygon(gc.custom_shape);
-          glowEl.style.clipPath = `polygon(${polyPoints})`;
-          glowEl.style.maskImage = '';
-          glowEl.style.webkitMaskImage = '';
-        }
-        break;
-      }
-
-      default: { // 'cone' — original behavior (also supports start_width for truncated cones)
-        const cTopInset = 50 - (50 / gc.spread);
-        // Apply start_width: interpolate from pointed (sw=0) to full width (sw=1)
-        const nearInset = gc.start_width > 0 ? cTopInset * (1 - gc.start_width) : cTopInset;
-        glowEl.style.clipPath = `polygon(${nearInset}% 0%, ${100 - nearInset}% 0%, 100% 100%, 0% 100%)`;
-        const stops = this._buildGlowGradientStops(r, g, b, gc.falloff, gc.gradient_stops);
-        glowEl.style.width = `${gc.width}px`;
-        glowEl.style.height = `${length}px`;
-        glowEl.style.transform = `translateX(-50%) translateY(${gc.offset_y}px) translateX(${gc.offset_x}px) rotate(${gc.direction}deg)`;
-        glowEl.style.transformOrigin = '50% 0%';
-        glowEl.style.background = `radial-gradient(ellipse at 50% 0%, ${stops})`;
-        this._applyEdgeSoftness(glowEl, gc, true);
-        break;
-      }
-    }
-
-    glowEl.style.filter = `blur(${gc.blur}px)`;
-    glowEl.style.opacity = String(opacity);
-
-    // Apply wall shadow occlusion if walls are configured
-    this._applyWallShadows(glowEl, entityId, gc, canvasRect);
-  }
-
-  /**
-   * Apply wall shadow mask to a glow element. Generates a canvas mask where
-   * wall segments block line-of-sight from the light, creating shadow regions.
-   * The mask is layered on top of any existing shape mask or clip-path.
-   *
-   * Uses a cached mask URL per entity. The mask only needs to be regenerated
-   * when the wall config, canvas dimensions, or glow config changes — NOT on
-   * every brightness/color state update.
-   */
-  _applyWallShadows(glowEl, entityId, gc, canvasRect) {
-    // Screen space: this builds a mask over the glow element, which sits at
-    // the marker's screen position. gc.direction arrives already turned by
-    // _getGlowConfig and is part of versionKey, so the mask cache invalidates
-    // on a rotation without any extra key.
-    const walls = this._wallsForRender(this._config.glow_walls || []);
-    if (!walls || walls.length === 0 || !canvasRect) {
-      return;
-    }
-
-    const canvasW = canvasRect.width;
-    const canvasH = canvasRect.height;
-
-    // Check if we already have a valid cached mask URL for this entity.
-    // Wall masks depend on: wall config, light position, glow dimensions, canvas size.
-    // None of these change on a typical hass state update (brightness/color change).
-    // Build a lightweight version key from the inputs that DO change.
-    if (!this._wallMaskPerEntity) this._wallMaskPerEntity = {};
-    const posPlan = this._config.positions[entityId] || { x: 50, y: 50 };
-    const pos = this._toScreenPct(posPlan.x, posPlan.y);
-    const glowWRaw = parseFloat(glowEl.style.width) || gc.width;
-    const glowHRaw = parseFloat(glowEl.style.height) || gc.length;
-    if (glowWRaw <= 0 || glowHRaw <= 0) return;
-    // Quantize glow dimensions to 8px buckets. scale_with_brightness sweeps
-    // the glow through hundreds of fractional sizes during one slider drag;
-    // computing the mask for the bucket size (it gets stretched over the
-    // element regardless) turns that sweep into a few cached masks instead
-    // of a canvas + PNG encode per brightness step per light. Worst-case
-    // geometric error is 4px on an already-soft shadow edge.
-    const glowW = Math.max(8, Math.round(glowWRaw / 8) * 8);
-    const glowH = Math.max(8, Math.round(glowHRaw / 8) * 8);
-
-    const versionKey = `${(pos.x * 10) | 0},${(pos.y * 10) | 0},${glowW | 0},${glowH | 0},${canvasW | 0},${canvasH | 0},${gc.shape},${gc.direction || 0},${this._wallConfigVersion || 0},${this._wallDoorStateKey()}`;
-    const cached = this._wallMaskPerEntity[entityId];
-    if (cached && cached.versionKey === versionKey) {
-      // Reuse previous mask URL — skip all computation
-      this._setWallMask(glowEl, cached.maskUrl);
-      return;
-    }
-
-    // Compute glow reach in canvas % for filtering distant walls.
-    // Use the larger of width/height as a conservative radius.
-    const reach = Math.max(glowW, glowH) / 2;
-    const reachPctX = reach / canvasW * 100;
-    const reachPctY = reach / canvasH * 100;
-
-    // Filter walls: skip segments entirely outside the glow's bounding box.
-    // A wall outside the glow area can't cast a shadow visible in the glow.
-    const relevantWalls = [];
-    for (let i = 0; i < walls.length; i++) {
-      const w = walls[i];
-      // A door standing open is not an occluder here either.
-      if (!this._wallBlocks(w)) continue;
-      // Cohen–Sutherland style rejection: both endpoints on the same
-      // side of the bounding box → wall is entirely outside glow reach
-      if (w.x1 < pos.x - reachPctX && w.x2 < pos.x - reachPctX) continue;
-      if (w.x1 > pos.x + reachPctX && w.x2 > pos.x + reachPctX) continue;
-      if (w.y1 < pos.y - reachPctY && w.y2 < pos.y - reachPctY) continue;
-      if (w.y1 > pos.y + reachPctY && w.y2 > pos.y + reachPctY) continue;
-      relevantWalls.push(w);
-    }
-
-    if (relevantWalls.length === 0) {
-      // No walls near this light — no mask needed
-      this._wallMaskPerEntity[entityId] = { versionKey, maskUrl: null };
-      return;
-    }
-
-    // Determine where the light is in the glow element's local space.
-    // Centered shapes (round, oval, custom): light is at center (50%, 50%)
-    // Directional shapes (cone, beam, bar, etc.): light is at top-center (50%, 0%)
-    const isCentered = gc.shape === 'round' || gc.shape === 'oval' || gc.shape === 'custom';
-    const maskSize = 256;
-    const lightMaskX = maskSize / 2;
-    const lightMaskY = isCentered ? maskSize / 2 : 0;
-
-    // Convert only the relevant wall segments to mask pixel coordinates.
-    // Pass glow rotation so walls are counter-rotated into the glow's local space.
-    const wallSegments = this._convertWallsToMaskCoords(
-      relevantWalls, pos.x, pos.y, glowW, glowH, canvasW, canvasH, maskSize, lightMaskX, lightMaskY, gc.direction || 0
-    );
-
-    // Generate (or retrieve cached) wall shadow mask
-    const maskUrl = this._getWallShadowMaskUrl(wallSegments, lightMaskX, lightMaskY, maskSize, gc.shape);
-
-    // Cache for this entity so subsequent state updates skip all the above
-    this._wallMaskPerEntity[entityId] = { versionKey, maskUrl };
-    this._setWallMask(glowEl, maskUrl);
-  }
-
-  /**
-   * Apply a wall mask URL to a glow element, combining with any existing
-   * shape mask (from edge_softness or custom shape).
-   */
-  _setWallMask(glowEl, maskUrl) {
-    if (!maskUrl) return;
-
-    const existingMask = glowEl.style.maskImage || glowEl.style.webkitMaskImage || '';
-    const wallMask = `url(${maskUrl})`;
-
-    if (existingMask && existingMask !== 'none' && existingMask !== '') {
-      // Combine existing mask with wall mask
-      const combined = `${existingMask}, ${wallMask}`;
-      glowEl.style.maskImage = combined;
-      glowEl.style.webkitMaskImage = combined;
-      glowEl.style.maskSize = '100% 100%, 100% 100%';
-      glowEl.style.webkitMaskSize = '100% 100%, 100% 100%';
-      glowEl.style.maskComposite = 'intersect';
-      glowEl.style.webkitMaskComposite = 'source-in';
-    } else {
-      // Wall mask only
-      glowEl.style.maskImage = wallMask;
-      glowEl.style.webkitMaskImage = wallMask;
-      glowEl.style.maskSize = '100% 100%';
-      glowEl.style.webkitMaskSize = '100% 100%';
-      glowEl.style.maskComposite = '';
-      glowEl.style.webkitMaskComposite = '';
-    }
-  }
-
-  /** Update glows for all light elements. Called from updateLights(). */
-  _updateAllGlows() {
-    // The shared light-field canvas owns diffusion when enabled; the per-light
-    // divs are not even in the DOM then.
-    if (this._fieldActive) return;
-    // Glow works in all modes — check if any glow is enabled
-    const hasGlobalGlow = this._config.glow.enabled;
-    const hasOverrides = Object.keys(this._config.glow_overrides).length > 0;
-    if (!hasGlobalGlow && !hasOverrides) return;
-
-    // Pre-compute canvas rect once per frame (avoid reflow per-light).
-    // Needed unconditionally now, not just for wall masks: percent glow sizes
-    // resolve against it.
-    let canvasRect = null;
-    const canvas = this._els.canvas;
-    if (canvas) {
-      canvasRect = canvas.getBoundingClientRect();
-      if (canvasRect.width <= 0 || canvasRect.height <= 0) canvasRect = null;
-    }
-
-    const lights = this.shadowRoot.querySelectorAll('.light');
-    lights.forEach(lightEl => {
-      const id = lightEl.dataset.entity;
-      const st = this._hass?.states[id];
-      if (!st) return;
-      // Only update if this entity actually has glow enabled
-      const gc = this._getGlowConfig(id);
-      if (!gc.enabled) return;
-      this._updateGlow(lightEl, id, st, canvasRect);
-    });
-  }
-
   /* ======================================================================
      LIGHT FIELD
      ----------------------------------------------------------------------
      One shared <canvas> layered over the plan and under the light markers.
 
-     Why a single canvas rather than the per-light `.light-glow` divs: each
-     `.light` is its own stacking context (the glow sits at z-index -1 inside
-     it), so overlapping glows can only ever composite with the painter's
+     Why a single canvas rather than an element per light, which is how the
+     card painted light until v1.58.0 removed that renderer: each `.light` is
+     its own stacking context (such an element sits at z-index -1 inside it),
+     so overlapping glows can only ever composite with the painter's
      algorithm — the topmost one wins and colours never mix. Drawing every
      light onto one surface with `globalCompositeOperation = 'lighter'` gives
      Co = as*Cs + ad*Cd, so a red pool crossing a blue pool really is magenta
@@ -14093,10 +13359,13 @@ class SpatialLightColorCard extends HTMLElement {
         // card down with it. Latch off instead and leave the plan readable.
         this._fieldFailed = true;
         console.warn('[spatial-lights-card] light field disabled after error:', err);
-        // _fieldActive is now false, but the DOM was built without the
-        // per-light .light-glow divs. Re-render so the legacy renderer this
-        // one displaced actually takes back over instead of leaving the card
-        // with no diffusion at all.
+        // _fieldActive is now false, but the DOM was built for a live field.
+        // Re-render so it matches: the canvas goes unless the walls still need
+        // it (and nothing draws on it while the latch holds), and every
+        // icon-only / minimal-ui marker gets back its .light-halo (the halo
+        // gate gives one to every marker while no field is live). There is
+        // no other renderer to take over: the card
+        // shows markers only until a setConfig clears the latch.
         if (this._hass && this._config && this._config.entities) {
           try { this._renderAll(); } catch (_) { /* nothing left to try */ }
         }
@@ -14242,9 +13511,9 @@ class SpatialLightColorCard extends HTMLElement {
    * Describe a light as an emission point plus the affine frame that turns
    * its glow shape into a unit primitive.
    *
-   * The frames deliberately mirror what `_updateGlow` does to the DOM element
-   * so a config that already looks right keeps looking right:
-   *  - centred shapes (round/oval/custom) put the light at the element centre
+   * The frames deliberately mirror the per-element glow the card drew until
+   * v1.58.0, so a config that was tuned against it keeps its geometry:
+   *  - centred shapes (round/oval/custom) put the light at the shape's centre
    *  - directional shapes put it at top-centre with the shape extending along
    *    local +Y, rotated about that point by `direction`
    */
@@ -14280,7 +13549,7 @@ class SpatialLightColorCard extends HTMLElement {
     // a disc, so its direction is immaterial.
     const direction = hasParams ? gc.direction : 0;
 
-    // Matches _updateGlow: length tracks brightness, width does not.
+    // Length tracks brightness, width does not (as the per-element glow did).
     const length = scaleB ? baseLength * Math.max(ratio, 0.1) : baseLength;
     const alpha = Math.min(1,
       (scaleB ? baseIntensity * Math.max(ratio, 0.05) : baseIntensity) * lumens.flux) * lf.exposure;
@@ -14314,8 +13583,9 @@ class SpatialLightColorCard extends HTMLElement {
       else fpSig = `c${JSON.stringify(gc.custom_shape)}`;
     } else {
       // Directional trapezoid. Far half-width is the full configured width;
-      // the near half-width comes from the same spread/start_width maths the
-      // clip-path uses, expressed as a fraction of the far half-width.
+      // the near half-width comes from the spread/start_width maths the
+      // per-element glow clipped its cones with before v1.58.0, expressed as
+      // a fraction of the far half-width.
       sx = width / 2;
       sy = Math.max(length, 1);
       let spread = gc ? gc.spread : 1.5;
@@ -14328,7 +13598,7 @@ class SpatialLightColorCard extends HTMLElement {
         near = 1;
         linear = true;
       } else {
-        // clip-path inset: nearInset = (50 - 50/spread) * (1 - sw)
+        // That clip's inset, in %: nearInset = (50 - 50/spread) * (1 - sw)
         const coneInset = 50 - (50 / spread);
         const nearInset = sw > 0 ? coneInset * (1 - sw) : coneInset;
         near = (50 - nearInset) / 50;
@@ -14382,7 +13652,7 @@ class SpatialLightColorCard extends HTMLElement {
       const angle = (i / N) * 360;
       const r = this._interpolateCustomRadius(sorted, angle);
       // Polar angle 0 = forward (+Y local, i.e. "down"), increasing clockwise,
-      // matching _buildCustomShapePolygon's convention.
+      // the convention `custom_shape` is documented in (_normalizeCustomShape).
       const rad = angle * Math.PI / 180;
       pts.push([r * Math.sin(rad), r * Math.cos(rad)]);
     }
@@ -14620,7 +13890,11 @@ class SpatialLightColorCard extends HTMLElement {
     return out;
   }
 
-  /** Falloff curves as [position 0-1, alpha] pairs (mirrors _buildGlowGradientStops). */
+  /**
+   * Falloff curves as [position 0-1, alpha] pairs: the curves the per-element
+   * glow used as CSS gradient stops before v1.58.0, so a `falloff` keeps its
+   * shape.
+   */
   _fieldGradientStops(falloff, customStops) {
     if (customStops && customStops.length >= 2) {
       return customStops.map(([pos, op]) => [Math.max(0, Math.min(1, pos / 100)), op]);
@@ -14643,8 +13917,9 @@ class SpatialLightColorCard extends HTMLElement {
    * Paint every lit entity onto the shared field canvas.
    *
    * Lights accumulate with `lighter` so overlapping colours add; the layer as
-   * a whole then composites over the plan with `mix-blend-mode` (screen by
-   * default, which tints the plan without crushing its own darks).
+   * a whole then composites over the plan with `mix-blend-mode`
+   * (`light_field.over_plan`; `normal` by default, the one mode that reads on
+   * both a white plan and a dark blueprint -- see _normalizeLightField).
    *
    * Every fill is worked out first (`fills`, in paint order), then painted.
    * The in-card canvas outside wall mode paints INCREMENTALLY: the last
@@ -14696,8 +13971,8 @@ class SpatialLightColorCard extends HTMLElement {
     const prev = this._fieldPrev;
     this._fieldPrev = null;
 
-    // Wall drawing can be armed with diffusion switched off; then the canvas
-    // exists only to show the geometry.
+    // Wall drawing (or `show_walls: always`) can need the canvas on a card
+    // that projects no light; then it exists only to show the geometry.
     if (!this._fieldActive) {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, canvasRect.width, canvasRect.height);
@@ -14731,14 +14006,13 @@ class SpatialLightColorCard extends HTMLElement {
       if (!isOn) continue;
 
       const gc = this._getGlowConfig(entityId);
-      // "Project light onto the plan", honoured at last. Only an AUTHORED
-      // false stops a light: an absent `enabled` means the user never
-      // configured glow, and those cards are meant to diffuse -- that is the
-      // documented `light_field: true` one-liner, and what getStubConfig
-      // produces. Walls are unaffected: _drawFieldWalls runs after this loop.
-      if (gc && gc.enabled_set && !gc.enabled) continue;
-      // Same rule as the legacy renderer, through the same helper, so the two
-      // cannot drift apart again the way they did over this exact question.
+      // "Project light onto the plan": an authored `enabled` decides, and with
+      // none `light_field.enabled: true` (the documented one-liner) turns the
+      // light on. The one rule, shared with _fieldActive; see _lightProjects.
+      // Walls are unaffected: _drawFieldWalls runs after this loop.
+      if (!this._lightProjects(entityId, gc)) continue;
+      // Absent brightness means full output; one helper, so the rule cannot
+      // drift between callers the way it once did between two renderers.
       const ratio = this._brightnessRatio(st.attributes);
 
       let rgb = gc && gc.color ? this._fieldRGB(gc.color) : null;
@@ -14748,7 +14022,8 @@ class SpatialLightColorCard extends HTMLElement {
       const em = this._getFieldEmitter(entityId, gc, rect, ratio);
       if (em.alpha <= 0.001) continue;
 
-      // Selection dimming — the CSS rule this replaces lived on .light-glow.
+      // Selection dimming: unselected lights paint at 0.3 of their alpha while
+      // anything is selected.
       let alpha = em.alpha;
       if (this._selectedLights && this._selectedLights.size > 0 && !this._selectedLights.has(entityId)) {
         alpha *= 0.3;
@@ -15511,7 +14786,8 @@ class SpatialLightColorCard extends HTMLElement {
     return { width: rect.height, height: rect.width, left: rect.left, top: rect.top };
   }
 
-  /** Walls in SCREEN space, for the renderers. Spreads, so `_door`/`_src`/
+  /** Walls in SCREEN space, for the field's occluders and its wall strokes
+   *  (_prepareOccluders, _drawFieldWalls). Spreads, so `_door`/`_src`/
    *  `_part` survive -- a wall rebuilt from scratch here would lose its door
    *  metadata and every door would silently become a solid wall. */
   _wallsForRender(walls) {
@@ -17116,8 +16392,9 @@ class SpatialLightColorCard extends HTMLElement {
    * Apply the draft locally, then tell the editor what changed.
    *
    * Local-first is what makes the shadows track the finger. The version bump
-   * is the fatal-if-forgotten step: both the field's occluder cache and the
-   * legacy mask cache short-circuit on a key containing it.
+   * (`_wallGeomVersion`, in _invalidateWallGeometry) is the
+   * fatal-if-forgotten step: the field's occluder cache short-circuits on a
+   * key containing it.
    */
   _commitWalls(delta) {
     const dividers = this._wallLayer() === 'dividers';
@@ -17142,13 +16419,9 @@ class SpatialLightColorCard extends HTMLElement {
     // pointermove re-establishes it.
     this._wallHoverIndex = null;
     this._wallGeomVersion = this._hashWalls(this._liveWalls());
-    this._wallConfigVersion = (this._wallConfigVersion || 0) + 1;
-    this._wallMaskPerEntity = {};
-    if (this._wallMaskCache) this._wallMaskCache.clear();
     this._fieldOccluders = null;
     this._requestLightFieldDraw();
     this._requestWallEditorDraw();
-    if (!this._fieldActive) this._updateAllGlows();
   }
 
   /** ---------- Light updates ---------- */
@@ -17335,7 +16608,6 @@ class SpatialLightColorCard extends HTMLElement {
     // Settled icons are not re-walked per update: see `_iconsSettled`.
     if (!this._iconsSettled) this._refreshEntityIcons();
     this._updateCanvasElements();
-    this._updateAllGlows();
     this._requestLightFieldDraw();
     // Reposition labels synchronously so they don't flash in the wrong
     // position for 1 frame before the rAF callback would run.
@@ -17615,10 +16887,10 @@ class SpatialLightColorCard extends HTMLElement {
     // YAML modal stays readable.
     const lf = this._config.light_field;
     const lfDefaults = this._normalizeLightField(null);
-    // The block is emitted when the renderer is on OR when any key differs from
+    // The block is emitted when `enabled` is on OR when any key differs from
     // its default. Gating on `enabled` alone dropped wall_color and wall_width
-    // for anyone on the classic renderer -- and walls are drawn there too, both
-    // while placing them and with show_walls: 'always'.
+    // for any card that leaves projection to `glow.enabled` -- and walls are
+    // drawn there too, both while placing them and with show_walls: 'always'.
     const lfKeys = lf
       ? Object.keys(lfDefaults).filter((k) => k !== 'enabled' && lf[k] !== lfDefaults[k])
       : [];
@@ -17626,8 +16898,9 @@ class SpatialLightColorCard extends HTMLElement {
       yamlLines.push('light_field:');
       // Only when true. Emitting `enabled: false` is noise, and emitting
       // nothing is correct: it re-parses to false. Emitting it unconditionally
-      // as true would switch a classic-renderer user to diffusion the moment
-      // they pasted their own YAML back.
+      // as true would turn projection on for every light without an authored
+      // `enabled` (see _lightProjects) the moment the user pasted their own
+      // YAML back.
       if (lf.enabled) yamlLines.push(`${indent}enabled: true`);
       lfKeys.forEach((k) => {
         const v = lf[k];
@@ -19247,8 +18520,9 @@ class SpatialLightColorCardEditor extends HTMLElement {
     // "no override" and "explicitly off", so a light projecting by inheritance
     // showed an OFF switch and the first click wrote a false that darkened it.
     // Showing the EFFECTIVE state fixed that lie and bought another: the switch
-    // then moved on its own when the card-level master switch or the renderer
-    // changed, because it was reporting an inherited value it did not own.
+    // then moved on its own when the card-level master switch (or, while there
+    // was one, the renderer select) changed, because it was reporting an
+    // inherited value it did not own.
     // Asking about the exclusion instead makes the control's own state the
     // whole truth -- nothing inherited is displayed, so nothing can drift.
     const glowOverrideDisabled = glowOverride.enabled === false;
@@ -19262,6 +18536,13 @@ class SpatialLightColorCardEditor extends HTMLElement {
     const glowOverrideShape = glowOverride.shape || '';
     const glowOverrideDirection = glowOverride.direction != null ? glowOverride.direction : '';
     const glowOverrideIntensity = glowOverride.intensity != null ? glowOverride.intensity : '';
+    // What "Global" means for the placeholders: the round pool while the
+    // card-level block has no emission key (the Emission rows show the same),
+    // otherwise the block's own shape / direction.
+    const glowPoolNow = this._glowPoolEmission();
+    const glowGlobal = (this._config.glow && typeof this._config.glow === 'object') ? this._config.glow : {};
+    const glowGlobalShape = glowPoolNow ? glowPoolNow.shape : (glowGlobal.shape || 'cone');
+    const glowGlobalDirection = glowPoolNow ? (glowPoolNow.direction || 0) : (glowGlobal.direction || 0);
     const styleOverride = (this._config.style_overrides && this._config.style_overrides[entity]) || '';
 
     return `
@@ -19339,7 +18620,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
           <div class="override-row">
             <label>Shape</label>
             <select data-entity="${entity}" data-key="glowShape">
-              <option value=""${!glowOverrideShape ? ' selected' : ''}>Global (${(this._config.glow && this._config.glow.shape) || 'cone'})</option>
+              <option value=""${!glowOverrideShape ? ' selected' : ''}>Global (${glowGlobalShape})</option>
               <option value="cone"${glowOverrideShape === 'cone' ? ' selected' : ''}>Cone</option>
               <option value="semicone"${glowOverrideShape === 'semicone' ? ' selected' : ''}>Semicone</option>
               <option value="round"${glowOverrideShape === 'round' ? ' selected' : ''}>Round</option>
@@ -19356,7 +18637,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
           </div>
           <div class="override-row">
             <label>Direction (°)</label>
-            <input type="number" data-entity="${entity}" data-key="glowDirection" value="${glowOverrideDirection}" placeholder="Global (${(this._config.glow && this._config.glow.direction) || 0})" min="0" max="360" step="5">
+            <input type="number" data-entity="${entity}" data-key="glowDirection" value="${glowOverrideDirection}" placeholder="Global (${glowGlobalDirection})" min="0" max="360" step="5">
           </div>
           <div class="override-row">
             <label>Intensity</label>
@@ -19633,11 +18914,12 @@ class SpatialLightColorCardEditor extends HTMLElement {
     const lfCfg = SpatialLightColorCard.prototype._normalizeLightField.call(
       Object.create(SpatialLightColorCard.prototype), config.light_field);
     // The same three-state rule the card paints by: an absent `enabled` means
-    // "never configured", and such a card DOES project under the field. The
-    // switch has to show that, or a legacy `light_field: true` card opens
-    // reading OFF while light is visibly on the plan -- and the user's first
-    // flip would then write an explicit false and go dark. One touch resolves
-    // the ambiguity permanently.
+    // "never configured", and such a card DOES project when
+    // `light_field.enabled` is on. The switch has to show that, or a
+    // `light_field: true` one-liner card opens reading OFF while light is
+    // visibly on the plan -- and the user's first flip would then write an
+    // explicit false and go dark. One touch resolves the ambiguity
+    // permanently.
     const glowProjects = this._glowProjectsEffective();
     const alSwitches = SpatialLightColorCard.findAdaptiveSwitches(this._hass);
 
@@ -20053,7 +19335,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
                 <input type="number" id="cfgLfWallWidth" min="0" max="24" step="1" placeholder="2">
               </div>
             </div>
-            <div class="sublabel">The walls you drew on the plan. Open doors use the same color, dashed. Walls show on the dashboard only when Light Projection &rsaquo; Show Walls is set to <em>always</em> &mdash; otherwise they appear while you are placing them.</div>
+            <div class="sublabel">The walls you drew on the plan. Open doors use the same color, dashed. Walls show on the dashboard only when Light Projection &rsaquo; Show walls is set to <em>always</em> &mdash; otherwise they appear while you are placing them.</div>
           </div>
         </div>
 
@@ -20279,7 +19561,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
         <!-- Glow Section -->
         <div class="section${glow.enabled || lfCfg.enabled ? '' : ' collapsed'}" id="section-glow">
           <div class="section-header" data-section="glow">
-            <h3>Light Projection${glowProjects ? (lfCfg.enabled ? ' &mdash; diffused' : ' &mdash; classic') : ''}</h3>
+            <h3>Light Projection${glowProjects ? ' &mdash; on' : ''}</h3>
             <span class="chevron">&#9660;</span>
           </div>
           <div class="section-body">
@@ -20288,16 +19570,6 @@ class SpatialLightColorCardEditor extends HTMLElement {
               <ha-switch id="cfgGlowEnabled"></ha-switch>
             </div>
             <div id="glowSettingsGroup" style="display:${glowProjects ? 'flex' : 'none'};flex-direction:column;gap:12px;">
-              <div class="option-row">
-                <div>
-                  <div class="label">Renderer</div>
-                  <div class="sublabel">Diffused draws every light on one shared layer, so overlapping colours merge and walls cast real shadows. Classic draws a separate shaped glow per light &mdash; cheaper, but colours cannot mix and each shadow is confined to its own light.</div>
-                </div>
-                <select id="cfgLfEnabled">
-                  <option value="field"${lfCfg.enabled ? ' selected' : ''}>Diffused</option>
-                  <option value="classic"${lfCfg.enabled ? '' : ' selected'}>Classic</option>
-                </select>
-              </div>
               <div class="override-subsection">Emission &mdash; shape and size of each light</div>
               <div class="two-col">
                 <div class="input-row">
@@ -20352,29 +19624,17 @@ class SpatialLightColorCardEditor extends HTMLElement {
                   <div class="sublabel">A plain number is CSS pixels, which covers a different share of the plan at every card width &mdash; so the editor preview and the dashboard disagree. A percentage (e.g. <b>25%</b>) is measured against the canvas, like light positions and walls, and renders the same everywhere.</div>
                 </div>
               </div>
-              <div class="two-col">
-                <div class="input-row">
-                  <label for="cfgGlowBlur">Blur (px)</label>
-                  <input type="number" id="cfgGlowBlur" min="0" max="100" step="1" placeholder="12">
-                </div>
-                <div class="input-row">
-                  <label for="cfgGlowColor">Color</label>
-                  <div class="color-input-row">
-                    <input type="color" id="cfgGlowColorPicker" value="#ffffff">
-                    <input type="text" id="cfgGlowColor" placeholder="Auto (entity color)">
-                  </div>
+              <div class="input-row">
+                <label for="cfgGlowColor">Color</label>
+                <div class="color-input-row">
+                  <input type="color" id="cfgGlowColorPicker" value="#ffffff">
+                  <input type="text" id="cfgGlowColor" placeholder="Auto (entity color)">
                 </div>
               </div>
               <div class="option-row">
                 <div class="label">Intensity <span id="cfgGlowIntensityValue" style="font-weight:400;">70%</span></div>
                 <div class="slider-row" style="flex:0 0 auto;">
                   <input type="range" id="cfgGlowIntensity" min="0" max="100" step="1" style="width:120px;">
-                </div>
-              </div>
-              <div class="option-row">
-                <div class="label">Edge Softness <span id="cfgGlowEdgeSoftnessValue" style="font-weight:400;">0%</span></div>
-                <div class="slider-row" style="flex:0 0 auto;">
-                  <input type="range" id="cfgGlowEdgeSoftness" min="0" max="100" step="1" style="width:120px;">
                 </div>
               </div>
               <div class="option-row">
@@ -20399,11 +19659,13 @@ class SpatialLightColorCardEditor extends HTMLElement {
               </div>
             </div>
 
-            <!-- Diffused-renderer options. The emission block above is shared:
-                 the field reads shape, size, direction, spread, start_width,
-                 intensity, falloff, gradient_stops, offsets, colour,
-                 custom_shape and scale_with_brightness from it. -->
-            <div id="lfSettingsGroup" style="display:${lfCfg.enabled ? 'flex' : 'none'};flex-direction:column;gap:12px;">
+            <!-- Compositing options (light_field.*), shown with the emission
+                 block above whenever light is projected: the field reads
+                 shape, size, direction, spread, start_width, intensity,
+                 falloff, gradient_stops, offsets, colour, custom_shape and
+                 scale_with_brightness from that block, and these say how the
+                 result is composited. -->
+            <div id="lfSettingsGroup" style="display:${glowProjects ? 'flex' : 'none'};flex-direction:column;gap:12px;">
               <div class="override-subsection">Diffusion &mdash; how the light is composited</div>
             <div class="option-row">
               <div><div class="label">Blend over plan</div><div class="sublabel">normal suits any plan; screen suits dark blueprints; multiply suits white plans</div></div>
@@ -20423,18 +19685,21 @@ class SpatialLightColorCardEditor extends HTMLElement {
                 </select>
               </div>
             </div>
-            <div class="two-col">
-              <div class="override-row"><label>Quality</label>
-                <select id="cfgLfQuality">
-                  ${SpatialLightColorCard.LIGHT_FIELD_QUALITIES.map(q => `<option value="${q}"${lfCfg.quality === q ? ' selected' : ''}>${q}</option>`).join('')}
-                </select>
-              </div>
-              <div class="override-row"><label>Show walls</label>
-                <select id="cfgLfShowWalls">
-                  ${['auto', 'always', 'never'].map(q => `<option value="${q}"${lfCfg.show_walls === q ? ' selected' : ''}>${q}</option>`).join('')}
-                </select>
-              </div>
+            <div class="override-row"><label>Quality</label>
+              <select id="cfgLfQuality">
+                ${SpatialLightColorCard.LIGHT_FIELD_QUALITIES.map(q => `<option value="${q}"${lfCfg.quality === q ? ' selected' : ''}>${q}</option>`).join('')}
+              </select>
             </div>
+            </div>
+            <!-- Outside both blocks, so it shows whatever the switch says:
+                 'always' is the one light_field option that still matters on
+                 a card that projects nothing (_fieldCanvasNeeded keeps a
+                 walls-only canvas for it). -->
+            <div class="option-row">
+              <div><div class="label">Show walls</div><div class="sublabel">auto: only while you place them &middot; always: on the dashboard too, even with no light projected &middot; never: only in the wall editor</div></div>
+              <select id="cfgLfShowWalls">
+                ${['auto', 'always', 'never'].map(q => `<option value="${q}"${lfCfg.show_walls === q ? ' selected' : ''}>${q}</option>`).join('')}
+              </select>
             </div>
           </div>
         </div>
@@ -20446,7 +19711,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
             <span class="chevron">&#9660;</span>
           </div>
           <div class="section-body">
-            <div class="sublabel" style="margin-bottom:8px;">Line segments or boxes that block projected light, like the walls of a room. They need Light Projection switched on above &mdash; and the <em>Diffused</em> renderer for exact shadows, since Classic confines each shadow to its own light.</div>
+            <div class="sublabel" style="margin-bottom:8px;">Line segments or boxes that block projected light, like the walls of a room. They need Light Projection switched on above.</div>
             <div class="option-row">
               <div>
                 <div class="label">Draw walls on the plan</div>
@@ -20518,7 +19783,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
           <div class="section-body">
             <div class="input-row">
               <label>Global Custom CSS</label>
-              <textarea id="cfgCustomCss" class="custom-css-textarea" rows="6" placeholder="/* Injected into shadow DOM */&#10;.light { ... }&#10;.light-glow { ... }"></textarea>
+              <textarea id="cfgCustomCss" class="custom-css-textarea" rows="6" placeholder="/* Injected into shadow DOM */&#10;.light { ... }&#10;.light-label { ... }"></textarea>
             </div>
             <div class="sublabel">CSS is injected into the card's shadow DOM. Use per-entity style overrides in each entity's settings.</div>
           </div>
@@ -20702,17 +19967,12 @@ class SpatialLightColorCardEditor extends HTMLElement {
     setVal('cfgGlowSpread', g.spread != null ? g.spread : '');
     setVal('cfgGlowLength', g.length != null ? g.length : '');
     setVal('cfgGlowWidth', g.width != null ? g.width : '');
-    setVal('cfgGlowBlur', g.blur != null ? g.blur : '');
     setVal('cfgGlowOffsetX', g.offset_x != null ? g.offset_x : '');
     setVal('cfgGlowOffsetY', g.offset_y != null ? g.offset_y : '');
     const glowIntensityPct = Math.round((g.intensity != null ? g.intensity : 0.7) * 100);
     setVal('cfgGlowIntensity', glowIntensityPct);
     const glowIntensityLabel = root.getElementById('cfgGlowIntensityValue');
     if (glowIntensityLabel) glowIntensityLabel.textContent = `${glowIntensityPct}%`;
-    const glowEdgePct = Math.round((g.edge_softness != null ? g.edge_softness : 0) * 100);
-    setVal('cfgGlowEdgeSoftness', glowEdgePct);
-    const glowEdgeLabel = root.getElementById('cfgGlowEdgeSoftnessValue');
-    if (glowEdgeLabel) glowEdgeLabel.textContent = `${glowEdgePct}%`;
     const glowStartPct = Math.round((g.start_width != null ? g.start_width : 0) * 100);
     setVal('cfgGlowStartWidth', glowStartPct);
     const glowStartLabel = root.getElementById('cfgGlowStartWidthValue');
@@ -20721,6 +19981,9 @@ class SpatialLightColorCardEditor extends HTMLElement {
     if (g.color && /^#[0-9a-fA-F]{6}$/.test(g.color)) {
       setVal('cfgGlowColorPicker', g.color);
     }
+    // A block with no emission key paints the light field's round pool, not
+    // the cone defaults the rows above just showed; say so.
+    this._showGlowPoolEmission(root);
 
     // Custom CSS
     const cssEl = root.getElementById('cfgCustomCss');
@@ -20747,9 +20010,12 @@ class SpatialLightColorCardEditor extends HTMLElement {
       cfgGlowEnabled: this._glowProjectsEffective(),
       cfgGlowScaleBrightness: g.scale_with_brightness !== false,
     };
-    const glowGroupEl = root.getElementById('glowSettingsGroup');
-    if (glowGroupEl) {
-      glowGroupEl.style.display = switches.cfgGlowEnabled ? 'flex' : 'none';
+    // The Emission and Diffusion blocks show together, whenever light is
+    // projected: the field is the only renderer, so its compositing options
+    // apply exactly when the emission does.
+    for (const groupId of ['glowSettingsGroup', 'lfSettingsGroup']) {
+      const groupEl = root.getElementById(groupId);
+      if (groupEl) groupEl.style.display = switches.cfgGlowEnabled ? 'flex' : 'none';
     }
     const setChecked = () => {
       Object.entries(switches).forEach(([id, val]) => {
@@ -21669,6 +20935,31 @@ class SpatialLightColorCardEditor extends HTMLElement {
     const ensureGlow = () => {
       if (!this._config.glow || typeof this._config.glow !== 'object') this._config.glow = {};
     };
+    // Every EMISSION writer goes through this one (the master switch does
+    // not: `enabled` is authorship, not emission), and so does every
+    // per-entity override writer that sets an emission value, because the
+    // card applies override emission keys only once the card-level block
+    // has one. A block that had no emission key paints the round pool;
+    // seeding the pool's values before the touched key is written keeps the
+    // edit to what was touched (see _glowPoolEmission).
+    const ensureGlowEmission = () => {
+      const pool = this._glowPoolEmission();
+      ensureGlow();
+      if (!pool) return;
+      this._config.glow.shape = pool.shape;
+      this._config.glow.width = pool.width;
+      // The pool's reach along the other axis too: _getFieldEmitter gives a
+      // pool light a length of twice the radius as well, and a round disc
+      // ignores length, so this changes no pixel. It is what a later shape
+      // change (oval, cone, ...) starts from, instead of the 80 px default.
+      this._config.glow.length = pool.width;
+      // 'smooth' is the glow default already; only a different light_field
+      // falloff needs writing down.
+      if (pool.falloff !== 'smooth') this._config.glow.falloff = pool.falloff;
+      // Only on a turned plan: the direction that turns back to 0, so the
+      // seeded disc is solved in the pool's unturned frame.
+      if (pool.direction != null) this._config.glow.direction = pool.direction;
+    };
     const glowEnabledEl = root.getElementById('cfgGlowEnabled');
     if (glowEnabledEl) {
       glowEnabledEl.addEventListener('change', () => {
@@ -21676,17 +20967,22 @@ class SpatialLightColorCardEditor extends HTMLElement {
         this._config.glow.enabled = glowEnabledEl.checked;
         // Done here rather than by a re-render: the editor does not rebuild
         // itself after its own change (_fireConfigChanged sets
-        // _configFromEditor and setConfig early-returns), so the Emission
-        // block would stay visible-but-dead until some other render.
-        const grp = this.shadowRoot.getElementById('glowSettingsGroup');
-        if (grp) grp.style.display = glowEnabledEl.checked ? 'flex' : 'none';
+        // _configFromEditor and setConfig early-returns), so the Emission and
+        // Diffusion blocks would stay visible-but-dead until some other render.
+        for (const groupId of ['glowSettingsGroup', 'lfSettingsGroup']) {
+          const grp = this.shadowRoot.getElementById(groupId);
+          if (grp) grp.style.display = glowEnabledEl.checked ? 'flex' : 'none';
+        }
+        // ...and the header's "on", which says the same thing.
+        const h3 = this.shadowRoot.querySelector('#section-glow .section-header h3');
+        if (h3) h3.textContent = `Light Projection${glowEnabledEl.checked ? ' — on' : ''}`;
         this._fireConfigChanged();
       });
     }
     const glowScaleEl = root.getElementById('cfgGlowScaleBrightness');
     if (glowScaleEl) {
       glowScaleEl.addEventListener('change', () => {
-        ensureGlow();
+        ensureGlowEmission();
         this._config.glow.scale_with_brightness = glowScaleEl.checked;
         this._fireConfigChanged();
       });
@@ -21695,7 +20991,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
     const glowShapeEl = root.getElementById('cfgGlowShape');
     if (glowShapeEl) {
       glowShapeEl.addEventListener('change', () => {
-        ensureGlow();
+        ensureGlowEmission();
         this._config.glow.shape = glowShapeEl.value;
         // Show/hide custom shape textarea
         const csRow = root.getElementById('cfgGlowCustomShapeRow');
@@ -21707,7 +21003,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
     if (glowCustomShapeEl) {
       let csTimer = null;
       const parseCustomShape = () => {
-        ensureGlow();
+        ensureGlowEmission();
         const parsed = this._parseCustomShapeText(glowCustomShapeEl.value);
         if (parsed) { this._config.glow.custom_shape = parsed; }
         else { delete this._config.glow.custom_shape; }
@@ -21725,7 +21021,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
     const glowFalloffEl = root.getElementById('cfgGlowFalloff');
     if (glowFalloffEl) {
       glowFalloffEl.addEventListener('change', () => {
-        ensureGlow();
+        ensureGlowEmission();
         this._config.glow.falloff = glowFalloffEl.value;
         this._fireConfigChanged();
       });
@@ -21737,7 +21033,6 @@ class SpatialLightColorCardEditor extends HTMLElement {
       ['cfgGlowSpread', 'spread'],
       ['cfgGlowLength', 'length'],
       ['cfgGlowWidth', 'width'],
-      ['cfgGlowBlur', 'blur'],
       ['cfgGlowOffsetX', 'offset_x'],
       ['cfgGlowOffsetY', 'offset_y'],
     ];
@@ -21745,12 +21040,19 @@ class SpatialLightColorCardEditor extends HTMLElement {
       const el = root.getElementById(id);
       if (!el) return;
       el.addEventListener('change', () => {
-        ensureGlow();
         const raw = el.value.trim();
+        // Clearing a row that only SHOWS the pool (_showGlowPoolEmission:
+        // Width, Length, and Direction on a turned plan) has nothing authored
+        // to delete. Seeding first and then deleting the key would leave e.g.
+        // `shape: round` with no width -- the 60 px default disc -- or, for
+        // Direction, a disc solved in the turned frame again. Keep the pool
+        // and put its value back in the row.
+        if (raw === '' && this._glowPoolEmission()) { this._showGlowPoolEmission(root); return; }
+        ensureGlowEmission();
         if (raw === '') { delete this._config.glow[key]; }
         else if ((key === 'width' || key === 'length') && /^\d+(\.\d+)?\s*%$/.test(raw)) {
           // Sizes may be plan-relative. Store the '%' form verbatim; the
-          // renderers resolve it against the canvas at paint time.
+          // field resolves it against the canvas at paint time.
           this._config.glow[key] = raw.replace(/\s+/g, '');
         } else {
           const v = parseFloat(raw);
@@ -21768,21 +21070,8 @@ class SpatialLightColorCardEditor extends HTMLElement {
         if (glowIntLabel) glowIntLabel.textContent = `${glowIntSlider.value}%`;
       });
       glowIntSlider.addEventListener('change', () => {
-        ensureGlow();
+        ensureGlowEmission();
         this._config.glow.intensity = parseFloat((parseInt(glowIntSlider.value, 10) / 100).toFixed(2));
-        this._fireConfigChanged();
-      });
-    }
-    // Glow edge softness slider (0-100 → 0-1)
-    const glowEdgeSlider = root.getElementById('cfgGlowEdgeSoftness');
-    const glowEdgeLabel = root.getElementById('cfgGlowEdgeSoftnessValue');
-    if (glowEdgeSlider) {
-      glowEdgeSlider.addEventListener('input', () => {
-        if (glowEdgeLabel) glowEdgeLabel.textContent = `${glowEdgeSlider.value}%`;
-      });
-      glowEdgeSlider.addEventListener('change', () => {
-        ensureGlow();
-        this._config.glow.edge_softness = parseFloat((parseInt(glowEdgeSlider.value, 10) / 100).toFixed(2));
         this._fireConfigChanged();
       });
     }
@@ -21794,7 +21083,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
         if (glowStartLabel) glowStartLabel.textContent = `${glowStartSlider.value}%`;
       });
       glowStartSlider.addEventListener('change', () => {
-        ensureGlow();
+        ensureGlowEmission();
         this._config.glow.start_width = parseFloat((parseInt(glowStartSlider.value, 10) / 100).toFixed(2));
         this._fireConfigChanged();
       });
@@ -21808,7 +21097,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
       glowColorText.addEventListener('input', () => {
         clearTimeout(glowColorTimer);
         glowColorTimer = setTimeout(() => {
-          ensureGlow();
+          ensureGlowEmission();
           const val = glowColorText.value.trim();
           if (val) {
             this._config.glow.color = val;
@@ -21821,7 +21110,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
       });
       glowColorText.addEventListener('change', () => {
         clearTimeout(glowColorTimer);
-        ensureGlow();
+        ensureGlowEmission();
         const val = glowColorText.value.trim();
         if (val) {
           this._config.glow.color = val;
@@ -21833,7 +21122,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
       });
       glowColorPicker.addEventListener('input', () => {
         glowColorText.value = glowColorPicker.value;
-        ensureGlow();
+        ensureGlowEmission();
         this._config.glow.color = glowColorPicker.value;
         this._fireConfigChanged();
       });
@@ -21848,18 +21137,10 @@ class SpatialLightColorCardEditor extends HTMLElement {
     // Appearance bindings call it from inside deferred callbacks, which run
     // long after this initializes -- so this is about reach, not a dead zone.)
     const lfSet = (key, value) => this._setLightFieldKey(key, value);
-    // Renderer choice, not a second enable switch: the two are one feature
+    // No control here writes `enabled`: the light field is the only renderer,
+    // and whether lights project is the master switch's `glow.enabled`
     // (glow.* says WHAT each light emits, light_field.* says HOW it is
-    // composited), and presenting them as peer toggles made users enable Glow
-    // and never discover that diffusion is what makes walls and colour mixing
-    // exact.
-    const lfSelect = root.getElementById('cfgLfEnabled');
-    if (lfSelect) {
-      lfSelect.addEventListener('change', () => {
-        lfSet('enabled', lfSelect.value === 'field');
-        this._render();
-      });
-    }
+    // composited).
     const lfNum = (id, key) => {
       const el = root.getElementById(id);
       if (!el) return;
@@ -21870,6 +21151,11 @@ class SpatialLightColorCardEditor extends HTMLElement {
     };
     lfNum('cfgLfExposure', 'exposure');
     lfNum('cfgLfRadius', 'radius');
+    // Reach sizes the pool a block with no emission key paints, and the
+    // Emission rows show that pool (_glowPoolEmission); registered after the
+    // writer above, so it reads the new radius.
+    const lfRadiusEl = root.getElementById('cfgLfRadius');
+    if (lfRadiusEl) lfRadiusEl.addEventListener('change', () => this._showGlowPoolEmission(root));
     lfNum('cfgLfAmbient', 'ambient');
     const lfSel = (id, key, asNumber) => {
       const el = root.getElementById(id);
@@ -21878,24 +21164,6 @@ class SpatialLightColorCardEditor extends HTMLElement {
         lfSet(key, asNumber ? parseFloat(el.value) : el.value);
       });
     };
-    // Mark the emission fields the diffused renderer ignores. It models soft
-    // shadow edges with samples/source_radius instead, so blur and edge
-    // softness are genuinely inert -- better greyed than silently dead.
-    const classicOnly = ['cfgGlowBlur', 'cfgGlowEdgeSoftness'];
-    classicOnly.forEach((id) => {
-      const el = root.getElementById(id);
-      if (!el) return;
-      const inert = !!(this._config.light_field
-        && (this._config.light_field === true || this._config.light_field.enabled));
-      el.disabled = inert;
-      const row = el.closest('.input-row, .override-row, .option-row');
-      if (row) {
-        row.style.opacity = inert ? '0.45' : '';
-        const lab = row.querySelector('label');
-        if (lab && !lab.dataset.baseText) lab.dataset.baseText = lab.textContent;
-        if (lab) lab.textContent = inert ? `${lab.dataset.baseText} (classic only)` : lab.dataset.baseText;
-      }
-    });
 
     lfSel('cfgLfOverPlan', 'over_plan');
     lfSel('cfgLfQuality', 'quality');
@@ -22123,7 +21391,10 @@ class SpatialLightColorCardEditor extends HTMLElement {
         const entity = sel.dataset.entity;
         if (!this._config.glow_overrides) this._config.glow_overrides = {};
         if (!this._config.glow_overrides[entity]) this._config.glow_overrides[entity] = {};
-        if (sel.value) { this._config.glow_overrides[entity].shape = sel.value; }
+        // An override's emission keys count only once the card-level block
+        // has one, so a pool card seeds it first (see ensureGlowEmission).
+        // Clearing does not: on a pool card the key it removes was inert.
+        if (sel.value) { ensureGlowEmission(); this._config.glow_overrides[entity].shape = sel.value; }
         else { delete this._config.glow_overrides[entity].shape; }
         // Show/hide per-entity custom shape textarea
         const csRow = root.querySelector(`.override-row[data-entity="${entity}"][data-key="glowCustomShapeRow"]`);
@@ -22138,7 +21409,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
         if (!this._config.glow_overrides) this._config.glow_overrides = {};
         if (!this._config.glow_overrides[entity]) this._config.glow_overrides[entity] = {};
         const parsed = this._parseCustomShapeText(ta.value);
-        if (parsed) { this._config.glow_overrides[entity].custom_shape = parsed; }
+        if (parsed) { ensureGlowEmission(); this._config.glow_overrides[entity].custom_shape = parsed; }
         else { delete this._config.glow_overrides[entity].custom_shape; }
         this._fireConfigChanged();
       };
@@ -22150,7 +21421,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
         if (!this._config.glow_overrides) this._config.glow_overrides = {};
         if (!this._config.glow_overrides[entity]) this._config.glow_overrides[entity] = {};
         const num = parseFloat(val);
-        if (Number.isFinite(num)) { this._config.glow_overrides[entity].direction = num; }
+        if (Number.isFinite(num)) { ensureGlowEmission(); this._config.glow_overrides[entity].direction = num; }
         else { delete this._config.glow_overrides[entity].direction; }
       });
     });
@@ -22159,7 +21430,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
         if (!this._config.glow_overrides) this._config.glow_overrides = {};
         if (!this._config.glow_overrides[entity]) this._config.glow_overrides[entity] = {};
         const num = parseFloat(val);
-        if (Number.isFinite(num)) { this._config.glow_overrides[entity].intensity = Math.max(0, Math.min(1, num)); }
+        if (Number.isFinite(num)) { ensureGlowEmission(); this._config.glow_overrides[entity].intensity = Math.max(0, Math.min(1, num)); }
         else { delete this._config.glow_overrides[entity].intensity; }
       });
     });
@@ -22179,10 +21450,11 @@ class SpatialLightColorCardEditor extends HTMLElement {
    *
    * The sibling of _setThemeKey, with two deliberate differences. It rescues
    * the documented `light_field: true` shorthand instead of clobbering it with
-   * `{}` (which would turn diffusion off the first time any control is
-   * touched), and it does NOT treat `false` as a delete the way _setThemeKey
-   * does -- `enabled: false` is a real stored value that selects the classic
-   * renderer, not an absent one.
+   * `{}` (which would turn projection off for every unconfigured light the
+   * first time any control is touched), and it does NOT treat `false` as a
+   * delete the way _setThemeKey does: a stored false is a value, not an
+   * absence. (No control writes `enabled` here any more; the Renderer select
+   * that wrote `enabled: false` went with the per-element renderer.)
    */
   _setLightFieldKey(key, value) {
     if (this._config.light_field === true) {
@@ -22200,11 +21472,12 @@ class SpatialLightColorCardEditor extends HTMLElement {
 
   /**
    * Does a light project, absent a per-entity override? Mirrors the card's
-   * three-state rule: an authored `glow.enabled` wins, and with none the
-   * renderer choice answers it (an unconfigured card DOES diffuse).
+   * three-state rule (`_lightProjects`): an authored `glow.enabled` wins, and
+   * with none `light_field.enabled` answers it (a `light_field: true` card
+   * with no glow block DOES project).
    *
    * The ONE answer for both card-level surfaces that need it: the header's
-   * "diffused / classic" suffix and the master switch's checked state. Both
+   * "on" suffix and the master switch's checked state. Both
    * used to carry their own inline copy of the rule and neither called this,
    * so the file held three spellings of one predicate -- and when the
    * per-entity switch stopped asking the question, the helper was left with no
@@ -22217,6 +21490,91 @@ class SpatialLightColorCardEditor extends HTMLElement {
     return SpatialLightColorCard.prototype._normalizeLightField.call(
       Object.create(SpatialLightColorCard.prototype),
       this._config && this._config.light_field).enabled;
+  }
+
+  /**
+   * What a glow block with NO emission key paints, as the Emission rows
+   * would write it: the light field's plain pool, a round disc as wide as
+   * twice `light_field.radius`, with `light_field.falloff` (the
+   * `params_set: false` branch of `_getFieldEmitter`). Null once any
+   * emission key is authored -- the block then paints its own values. Asked
+   * through the card's own normalizers, so "authored" is `params_set`
+   * exactly.
+   *
+   * Two jobs, both so the Emission block tells the truth about a fresh
+   * `glow: {enabled: true}`:
+   *  - `_setDOMValues` SHOWS these values while nothing is authored, instead
+   *    of the px-cone defaults (Shape "Cone") over a round pool;
+   *  - the first emission edit SEEDS them (`ensureGlowEmission` in
+   *    `_attachEditorListeners`), because authoring any key flips
+   *    `params_set` and the block stops being a pool. Unseeded, nudging
+   *    Intensity turned every light into the 60x80 px default cone. Seeded,
+   *    the edit changes only what was touched, for every light without
+   *    per-entity emission overrides: a round width of twice a percent
+   *    radius resolves to exactly twice the radius. The seed also writes
+   *    `length` = `width` (a pool light's length is twice the radius too, and
+   *    a disc ignores it), so a later shape change starts from the pool's
+   *    footprint rather than the 80 px default length.
+   *
+   * Overrides: the card applies a per-entity override's emission keys only
+   * once the card-level block has an emission key of its own. So the
+   * per-entity Shape / Custom shape / Direction / Intensity writers seed
+   * too (on a write, not on a clear), and any seed makes EVERY override's
+   * emission keys count from then on: a light whose override names a shape
+   * or an intensity changes with the first edit, whichever row it was.
+   *
+   * Clearing a row that only shows these values (Width, Length, Direction
+   * on a turned plan) writes nothing and puts the value back: there is no
+   * authored key to delete, and seeding then deleting would leave a block
+   * that is not the pool.
+   *
+   * On a quarter-turned plan it also carries `direction`. The pool is never
+   * turned (`_getFieldEmitter` gives a block with no emission key direction
+   * 0), while an authored block's direction is turned with the plan by
+   * `_getGlowConfig`, so a seeded round disc would be solved in a frame
+   * turned by `plan_rotation`. The disc is the same circle, but the wall
+   * shadow solve is not frame-invariant: measured on a 59-wall plan at 270,
+   * 4156-26613 of 2.6M field pixels moved, by up to 255 levels, along
+   * shadow edges. `360 - plan_rotation` is the direction that turns back to
+   * exactly 0, so the seeded disc is solved in the pool's own frame (0
+   * pixels moved at 90 and 270). A round disc shows no direction, so the
+   * key is otherwise invisible; it only steers a later shape change, which
+   * then starts pointing the way the screen's "down" was -- an override
+   * shape with no direction of its own included. The key is authored, so it
+   * also turns with any later change of `plan_rotation`. Unturned plans get
+   * no `direction` key.
+   *
+   * Limit: a percent `light_field.radius` above 200% (YAML only; the
+   * editor's Reach writes px) seeds a width the glow normalizer caps at 400%.
+   * Editor-only: what a card paints for any config is unchanged.
+   */
+  _glowPoolEmission() {
+    const proto = SpatialLightColorCard.prototype;
+    const bare = Object.create(proto);
+    const g = proto._normalizeGlowConfig.call(bare, this._config && this._config.glow);
+    if (g.params_set) return null;
+    const lf = proto._normalizeLightField.call(bare, this._config && this._config.light_field);
+    const r = lf.radius;
+    const width = typeof r === 'string' ? `${parseFloat(r) * 2}%` : r * 2;
+    const pool = { shape: 'round', width, falloff: lf.falloff };
+    const turn = SpatialLightColorCard.normalizeRotation(this._config && this._config.plan_rotation);
+    if (turn) pool.direction = 360 - turn;
+    return pool;
+  }
+
+  /** Show the pool's emission in the Emission rows (see _glowPoolEmission). */
+  _showGlowPoolEmission(root) {
+    const pool = this._glowPoolEmission();
+    if (!pool || !root) return;
+    const set = (id, v) => { const el = root.getElementById(id); if (el) el.value = v; };
+    set('cfgGlowShape', pool.shape);
+    set('cfgGlowWidth', pool.width);
+    // What ensureGlowEmission seeds; a pool light's length is its width.
+    set('cfgGlowLength', pool.width);
+    set('cfgGlowFalloff', pool.falloff);
+    set('cfgGlowDirection', pool.direction != null ? pool.direction : '');
+    const csRow = root.getElementById('cfgGlowCustomShapeRow');
+    if (csRow) csRow.style.display = 'none';
   }
 
   /** Set/delete a key under config.theme, pruning the object when empty. */

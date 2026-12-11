@@ -163,19 +163,29 @@ window.ignoresScaleFlag=async function(){
   return {at800:a.energy, at3200:b.energy, lumensStillApply: b.energy>a.energy};
 };
 
-// The classic renderer must honour it too.
-window.classicRenderer=async function(){
+// A glow-only card (glow.enabled with light_field NOT switched on) must honour
+// it too. Until v1.58.0 that card used the per-element renderer and this probe
+// measured its .light-glow box; the field is the only renderer now, so it is
+// measured on the canvas, and must equal the same card with light_field on
+// (every light has an authored `enabled`, so the switch changes nothing).
+window.glowOnly=async function(){
   const out={};
   for (const lm of [800,3200]){
-    await window.mount({glow:{enabled:true,shape:'round',width:'40%',intensity:0.6},
-      light_field:{enabled:false}, lumens_overrides:{'light.x':lm}});
-    const g=card.shadowRoot.querySelector('.light-glow');
-    const cs=getComputedStyle(g), b=g.getBoundingClientRect();
-    out['lm'+lm]={w:Math.round(b.width), h:Math.round(b.height), opacity:cs.opacity};
+    const cfg=(lf)=>({glow:{enabled:true,shape:'round',width:'40%',intensity:0.6},
+      light_field:{enabled:lf}, lumens_overrides:{'light.x':lm}});
+    await window.mount(cfg(false));
+    const m=window.energy();
+    m.fieldActive=card._fieldActive;
+    m.glowDivs=card.shadowRoot.querySelectorAll('.light-glow').length;
+    await window.mount(cfg(true));
+    m.sameAsFieldOn=window.energy().energy===m.energy;
+    out['lm'+lm]=m;
   }
   return Object.assign(out, {
-    biggerAt3200: out.lm3200.w > out.lm800.w,
-    brighterAt3200: parseFloat(out.lm3200.opacity) >= parseFloat(out.lm800.opacity)});
+    paintsViaField: out.lm800.fieldActive===true && out.lm800.glowDivs===0 && out.lm800.energy>0,
+    sameAsFieldOn: out.lm800.sameAsFieldOn && out.lm3200.sameAsFieldOn,
+    biggerAt3200: out.lm3200.radius > out.lm800.radius,
+    brighterAt3200: out.lm3200.energy > out.lm800.energy});
 };
 
 // Extremes the user explicitly allows must not break anything.
@@ -218,5 +228,6 @@ window.editor=async function(){
     wroteNew: !!(fired && fired.lumens_overrides && fired.lumens_overrides['light.y']===2500)};
 };
 </script>
-<script>document.write('<script src="../hass-spatial-lights-card.js?v='+Date.now()+'"><\/script>');</script>
+<script>const SRC=new URLSearchParams(location.search).get('src')||'../hass-spatial-lights-card.js';
+document.write('<script src="'+SRC+(SRC.includes('?')?'&':'?')+'v='+Date.now()+'"><\/script>');</script>
 </body></html>

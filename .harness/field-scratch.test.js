@@ -165,7 +165,7 @@ section('K4', () => {
   // The REAL visibilitychange handler, as connectedCallback installs it.
   hide(false); const o = mk(); need(o);
   const calls = [];
-  for (const m of ['_cancelActiveInteractions', '_refreshEntityIcons', '_updateAllGlows', '_requestLightFieldDraw']) o[m] = () => calls.push(m);
+  for (const m of ['_cancelActiveInteractions', '_refreshEntityIcons', '_requestLightFieldDraw']) o[m] = () => calls.push(m);
   o._isInsideEditorPreview = () => false;
   o._installCanvasObserver = () => {};
   o._repaintCanvasLayers = () => {};
@@ -387,7 +387,6 @@ section('K9', () => {
   o._syncGridVisibility = () => {};
   o._cancelActiveInteractions = () => {};
   o._refreshEntityIcons = () => {};
-  o._updateAllGlows = () => {};
   o.connectedCallback();
   o._requestLightFieldDraw();
   // One draw's ops on the main card, and what kind of draw it was.

@@ -11,7 +11,7 @@
 - `set hass(hass)` — Lovelace contract; diffs `prev.states` vs `next.states` over `_watchedEntityIds()` (the lights, canvas-element entities, the adaptive-lighting switch and the wall door sensors) in `_isRelevantHassChange`, and runs `updateLights()` only when something relevant changed. A hass object with the SAME `states` object (HA also replaces hass for themes, the user, panels and the registries) is irrelevant without a lookup. The id list is memoized on the identities of `_config`, `entities`, `canvas_elements`, `glow_walls` and the switch id; the card replaces those arrays whenever it edits them, so a new path that edits one IN PLACE must clear `this._watched`. An irrelevant change re-checks the `ha-icon`s only while `_iconsSettled` is false (§3). First call goes through `_renderAll()`. Every later call is HELD while the card is DETACHED (`_holdHassWhileUnseen`, its first statement): `_hass` still becomes the newest object, `prev` for the next applied update is the last hass the DOM showed (`_hassShown`), and exactly one catch-up runs on reconnect or at HA's next assignment (§8f). A card in a hidden tab is NOT held.
 - **Never enumerate `hass.states` in the card** (`Object.keys/values/entries`, `for…in`; the editor may). Kiosk Assistant's "Filter dashboard updates" treats a card that does as reading every entity and stops filtering the whole view, so a wall tablet then processes every state change in the house. Walk `hass.entities` (the display registry) and look ids up in `hass.states` instead, as `_loadZigbeeGroups` and `findAdaptiveSwitches` do.
 - `_renderAll()` — destructive: writes the whole `shadowRoot.innerHTML`, caches element refs, calls `_attachEventListeners()`. Calls `_cancelActiveInteractions()` first so an in-flight gesture commits its pending value before the DOM is wiped.
-- `updateLights()` — non-destructive: walks each `.light` and re-applies classes / styles (color, on/off, selected, unavailable) to the markers whose state OBJECT or selected flag changed since they were last painted (`_markerPaint`, see §3). Every other marker already shows exactly that. Drives `_updateControlValues`, `_refreshColorPresets`, `_updateAllGlows`, `_repositionLabels`.
+- `updateLights()` — non-destructive: walks each `.light` and re-applies classes / styles (color, on/off, selected, unavailable) to the markers whose state OBJECT or selected flag changed since they were last painted (`_markerPaint`, see §3). Every other marker already shows exactly that. Drives `_updateControlValues`, `_refreshColorPresets`, `_requestLightFieldDraw` (the light field, §8), `_repositionLabels`.
 
 ---
 
@@ -68,7 +68,7 @@
      style="left:Px%; top:Px%; ..."
      data-entity="..." tabindex="0" role="button"
      aria-label="..." aria-pressed="..." aria-disabled="...">
-  <div class="light-glow"></div>?            <!-- if glow enabled -->
+  <div class="light-halo" aria-hidden="true"></div>?  <!-- icon-only / minimal-ui, unless the field is live AND (paints this light OR light_field.enabled: true) (§8) -->
   <ha-icon ...>?                              <!-- if icons -->
   <div class="light-label">...</div>
   <div class="light-status-badge">?</div>?    <!-- if unavailable -->
@@ -806,7 +806,7 @@ before), `noAutoDoorways`, `editorSwitch` (deletes the key when off) and `yaml` 
 30ms timer, not rAF: with the pane hidden rAF runs at ~1Hz, which turned a double tap into two taps
 a second apart. And Escape must be dispatched on DOCUMENT, which is where the card listens.
 
-**Cancellation:** `_cancelActiveInteractions()` is the single sink for "abort everything." It releases capture, clears `_dragState`, all timers, magnifier state, color-wheel gesture, and commits any pending slider value. It's called from `_onPointerCancel`, `disconnectedCallback`-equivalent (via `_cancelActiveInteractions`), `visibilitychange` (when `document.hidden`), `window.blur`, and at the top of `_renderAll`. The hidden branch of `visibilitychange` also releases the field's scratch canvas (`_releaseFieldScratch`, §8f); the visible branch re-checks the icons, re-runs the glows and bumps `_fieldGen` before it asks for a draw, so that redraw is a full repaint (§8). Nothing is held while the page is hidden, so there is nothing for it to release.
+**Cancellation:** `_cancelActiveInteractions()` is the single sink for "abort everything." It releases capture, clears `_dragState`, all timers, magnifier state, color-wheel gesture, and commits any pending slider value. It's called from `_onPointerCancel`, `disconnectedCallback`-equivalent (via `_cancelActiveInteractions`), `visibilitychange` (when `document.hidden`), `window.blur`, and at the top of `_renderAll`. The hidden branch of `visibilitychange` also releases the field's scratch canvas (`_releaseFieldScratch`, §8f); the visible branch re-checks the icons and bumps `_fieldGen` before it asks for a draw, so that redraw is a full repaint (§8). Nothing is held while the page is hidden, so there is nothing for it to release.
 
 ---
 
@@ -1750,20 +1750,74 @@ leading+trailing throttle is what keeps a drag to ~7 calls/sec.
 
 ## 8. Glow / Walls
 
-Two renderers exist; exactly one is live at a time, decided by the `_fieldActive` getter (`light_field.enabled` + a 2D-canvas feature test).
+**One renderer: the light field** (since v1.58.0). Every projected light is drawn on one shared
+`<canvas class="light-field">` by `_renderLightField`. Which lights it draws is `_lightProjects`, and
+whether the card has a field at all is `_fieldActive` (both below, "Which lights project").
+
+Until v1.57.0 there was a second renderer, upstream's: a `.light-glow` div inside each marker, painted
+with a CSS gradient, a `filter: blur` and a PNG wall-shadow mask per light (`_updateGlow`,
+`_updateAllGlows`, `_applyWallShadows`, `_generateWallShadowMask` and friends). It drew every card
+that set `glow.enabled` without `light_field.enabled: true`, and it was the fallback when the field
+failed. It was removed rather than fixed, for two measured reasons:
+
+- **It was wrong on turned plans.** The wall mask counter-rotated the walls by `gc.direction`,
+  assuming the element was rotated by it. The `round` element never is, and `_getGlowConfig` adds
+  `plan_rotation` to every light's direction, so from v1.20.0 every round light on a turned plan had
+  its mask swung 90, 180 or 270 degrees about the light: a room-shaped cut-out lying across the next
+  room. On a ~60-light plan turned 270 (520 px wide), 64.0% of the pixels that should have been lit
+  came out dark and 12.8% of the pixels in shadow came out lit, judged by a straight-ray test from
+  each light against the walls. A fix for that and four smaller mask defects brought both to 0 (at most 10 shadow pixels lit
+  in any case tried), but:
+- **It was heavier than the field**, measured on that fixed build (6 fresh pages per setup, Williams
+  order, paired ratios against an A/A floor). With an accelerated canvas at 1x, a tap cost 13x the
+  GPU-process time (1905 vs 139 ms) and 2.8x the main thread, a one-light update 2.5x the main
+  thread and 3.0x the GPU, and a lasso move's 95th-percentile latency was 5.0x. On the slow-tablet
+  emulation (software canvas, CPU throttled 6x) it kept each main-thread task shorter -- longest
+  task 0.30-0.45x, tap p95 0.71x, because the field's draw is one ~171 ms task there -- but moved the
+  cost onto the raster threads: 36x (one-light update) to 103x (tap) the raster work, and 3.1-5.7x
+  the main-thread plus raster CPU. Every hass update rewrote all ~60 glow styles (~64 ms at 6x, half
+  of it re-assigning data-URL masks) and re-rasterised every overlapping blurred, masked glow (~632
+  ms of raster per update at desktop speed, against ~17 ms for the field). The throttle slows only
+  the main thread, so that emulation understates it on a real tablet.
+
+It also could not mix colours, its `blur` could not soften a wall shadow (CSS applies the filter
+before the mask, so the mask cuts the already-blurred glow; measured, the light past a wall was the
+same at blur 0, 12 and 30), and it was ~875 lines of second renderer that every emission change had
+to be mirrored into.
 
 **Sizes may be plan-relative.** `glow.width`, `glow.length` and `light_field.radius` accept a number (CSS px) or a `'NN%'` string. `_normalizeGlowLength` preserves the `%` form verbatim; `_resolveGlowLength(value, rect)` resolves it at paint time against the canvas WIDTH (not the diagonal or height, so a round pool stays round whatever the plan's aspect). `_normalizeGlowOverrides` must route `length`/`width` through `_normalizeGlowLength` too, not `Number()`: `Number('26%')` is NaN, so per-entity percentages were silently dropped and the light fell back to the card-level size. It passes a null fallback, so an unusable value omits the key rather than inventing a default.
 
-Both renderers resolve: the field in `_getFieldEmitter`, the legacy path in `_updateGlow` via a resolved copy of `gc` — which is why `_updateAllGlows` now measures the canvas rect unconditionally, not just when walls exist. Pixels are inherently width-dependent (56% of the plan at 460px, 19% at 1360px), which is why the editor preview and the dashboard disagreed; percentages are width-invariant. Plain numbers stay px for back-compat; only `light_field.radius` defaults to `'19%'`, being new to this fork.
+The field resolves them in `_getFieldEmitter`, against the rect it is drawing. Pixels are inherently width-dependent (56% of the plan at 460px, 19% at 1360px), which is why the editor preview and the dashboard disagreed; percentages are width-invariant. Plain numbers stay px for back-compat; only `light_field.radius` defaults to `'19%'`, being new to this fork.
 
-**They are not two features.** `glow.*` says WHAT each light emits — shape, width, length, direction, spread, start_width, intensity, falloff, gradient_stops, offsets, colour, custom_shape, scale_with_brightness — and the field renderer reads ALL of those; `light_field.*` says HOW that emission is composited (renderer choice, blend, exposure, ambient, soft-shadow samples, quality). Only `glow.blur` and `glow.edge_softness` are field-inert -- and that is a real gap, not an equivalence. An earlier version of this line said the field "models soft edges with `samples`/`source_radius` instead", which conflates two different edges: those jitter the emitter ORIGIN to widen SHADOW penumbra with distance from an occluder, and with no walls in range they do nothing at all to the glow's own boundary. So `falloff: uniform` and soft-edged `custom` shapes remain classic-only, and closing that would mean giving `_fillFieldPolygon` a real edge-softness term. `light_field.radius` applies only to lights with no glow config of their own.
+**`glow` and `light_field` are not two features.** `glow.*` says WHAT each light emits — shape, width, length, direction, spread, start_width, intensity, falloff, gradient_stops, offsets, colour, custom_shape, scale_with_brightness — and the field reads ALL of those (once `params_set`, below); `light_field.*` says HOW that emission is composited (blend, exposure, ambient, soft-shadow samples, quality) and, through `enabled`, whether lights nobody configured project at all. `glow.blur` and `glow.edge_softness` do nothing: only the per-element renderer ever read them, and since v1.58.0 they are kept in the normalizers (`_normalizeGlowConfig`, `_normalizeGlowOverrides`) only so existing YAML neither breaks nor warns. That is a real gap, not an equivalence. An earlier version of this line said the field "models soft edges with `samples`/`source_radius` instead", which conflates two different edges: those jitter the emitter ORIGIN to widen SHADOW penumbra with distance from an occluder, and with no walls in range they do nothing at all to the glow's own boundary. The field implements every falloff, `uniform` included (`_fieldGradientStops` gives it a flat `[[0, 1], [1, 1]]`); what it lacks is a SOFT EDGE, so a `uniform` pool and a `custom` shape end hard where the old renderer could feather them. (This paragraph used to call `falloff: uniform` classic-only. Only its soft edge ever was.) Closing that would mean giving `_fillFieldPolygon` a real edge-softness term. The two inert keys still count towards `params_set`, so `glow: {enabled: true, blur: 12}` takes the px emission defaults (a 60x80 px cone) rather than the `light_field.radius` pool: excluding them would change what a `light_field.enabled: true` card with such a block draws today. `light_field.radius` (and `light_field.falloff`) apply only to lights whose card-level `glow` has no emission key, i.e. `params_set` false.
 
-The editor therefore presents ONE "Light Projection" section: a single enable switch, a **Renderer** select (Diffused / Classic) writing `light_field.enabled`, a shared Emission block, and a Diffusion block shown only for the field. (Two `light_field` keys live outside it, under **Appearance** -- `wall_color` and `wall_width`; see §8e for why that is placement rather than an exception.) Two peer sections with two "Enable" switches led users to turn on Glow and never discover that diffusion is what makes wall shadows and colour mixing exact. `cfgGlowBlur`/`cfgGlowEdgeSoftness` are disabled and suffixed "(classic only)" under the field.
+**The pool / cone cliff is real in YAML and hidden in the editor.** Authoring ANY emission key flips `params_set`, and every light jumps from the round `light_field.radius` pool to that key plus the px defaults: one `intensity: 0.5` turns a ~38%-wide disc into a 60x80 px cone. That is the card's rule and it is not changed (a `light_field.enabled: true` card with such a block draws it today). What the editor does about it, since v1.58.0, is make the first edit not cross the cliff: `_glowPoolEmission()` returns what a block with no emission key paints -- `{shape: 'round', width: 2 x light_field.radius, falloff: light_field.falloff}`, plus `direction` on a turned plan (below), asked through the card's own normalizers so "no emission key" is `params_set` exactly, and null once any emission key is authored -- and (a) `_showGlowPoolEmission`, called from `_setDOMValues` right after the glow rows are filled and again when Reach (`cfgLfRadius`) changes, shows those values in Shape / Width / Length / Falloff / Direction (and hides the custom-shape row) instead of the cone defaults the rows would otherwise display; (b) every emission writer in `_attachEditorListeners` goes through `ensureGlowEmission`, which writes `shape`, `width`, `length` (= `width`), `falloff` when it is not the glow default `smooth`, and `direction` when there is one, BEFORE the touched key. The writers are scale_with_brightness, shape, custom_shape, falloff, direction, spread, length, width, offset_x, offset_y, intensity, start_width, the colour text field (input and change) and the colour picker, plus the per-entity override writers below. The master switch does not seed: `enabled` is authorship, not emission. A round width of twice a percent radius resolves to exactly twice the radius (doubling is exact in binary), so the seeded block paints the same emitter field for field. `length` is seeded because a pool light's length is ALSO twice the radius (`_getFieldEmitter`'s `params_set: false` branch) and a disc ignores it, so it changes no pixel; without it the first Shape change to oval or a directional shape started from the 80 px default length (an oval 300 px wide and 80 px long on a 150 px reach) instead of the pool's footprint.
+
+**Clearing a row that only shows the pool writes nothing.** `_showGlowPoolEmission` puts values into rows (Width, Length, Direction on a turned plan) that v1.57.0 left empty, which makes clearing one a real `change`. Seeding and then deleting the key would leave `{shape: 'round'}` with no width (every light the 60 px default disc) or a seeded disc with no direction (solved in the turned frame again, the defect below), and a first draft of the seed did exactly that. The number-field handler therefore returns before seeding when the value is empty and `_glowPoolEmission()` is not null, and puts the shown value back. Clearing a row of an AUTHORED block still deletes its key.
+
+**The per-entity override writers seed too.** `_getFieldEmitter` reads an override's emission keys only through `_getGlowConfig`'s merge onto a card-level block with `params_set`, and overrides never set it, so on a pool card the per-entity Shape / Custom shape / Direction / Intensity rows wrote keys that changed nothing on screen (true of every `light_field: true` pool card in v1.57.0, and of every former per-element `glow: {enabled: true}` card from v1.58.0). Each of those writers calls `ensureGlowEmission()` before it writes a value (not when it clears one: on a pool card the key it removes was inert, and seeding there would activate the other overrides for nothing), so the card block becomes the explicit pool and the override applies. The card's rule is deliberately unchanged; the editor now meets it. The per-entity placeholders say what "Global" paints: `Global (round)` and the pool's direction while `_glowPoolEmission()` is not null, the block's own shape (default cone) and direction otherwise.
+
+**On a turned plan the seed also writes `direction: 360 - plan_rotation`, and it has to.** The pool is never turned (`_getFieldEmitter` gives a block with no emission key direction 0), while an authored block's `direction` -- default 0 included -- is turned by `_getGlowConfig`. Seeded without a direction, the disc was the same circle solved in a frame turned by `plan_rotation`, and the shadow solve, exact as geometry (visibility is affine-invariant, below), is not bit-identical across frames, because its rays and corner epsilons are cast in the light's own frame: on a 59-wall plan, with overrides dropped, 4156-26613 of 2.6M field pixels moved at 270 and 4451-25866 at 90, by up to 255 levels, along shadow edges. `360 - plan_rotation` turns back to exactly 0, so the seeded disc is solved in the pool's own frame: 0 pixels differ and the field hashes match at 0/90/180/270 for each `light_field` tried (the default 19% reach, 12.5% with `linear`, 140 px with `exponential`, no `light_field` block), seeded and then with Intensity set to the 70% it already showed. Unturned plans get no `direction` key and the Direction field shows blank. Three consequences, all editor-only (what a card paints for a given config is unchanged):
+
+- The seeded direction is invisible on a disc but steers a LATER shape change: pick Cone after the seed and it points down the SCREEN, not down the plan as an unseeded YAML `shape: cone` would. The Direction field shows the number, so it is not hidden.
+- Seeding gives the card-level block emission keys, so from then on the emission keys in `glow_overrides` apply (overrides never set `params_set` themselves; see "What does it emit?" below), and an override `shape` with no `direction` of its own inherits the seeded one, so it too points down the screen.
+- A percent `light_field.radius` above 200% (YAML only: the editor's Reach is a px `type=number` field) seeds a width the glow normalizer caps at 400%, so that seed is smaller than the pool.
+- "Only what you touched changes" holds for lights WITHOUT per-entity emission overrides. Any seed -- a card-level row or a per-entity one -- activates every override's emission keys at once, so a light whose override names a shape or an intensity changes with the first edit, whichever row it was (setting card Intensity to the 70% it already showed turns an override `{shape: cone, intensity: 0.3}` from the pool disc into that cone). That is the override rule ("What does it emit?" below) doing what it says.
+- The seeded `direction` is an authored key, so it turns with any later change of `plan_rotation`: seed at 270 (direction 90), rotate the plan back to 0, and a later directional shape points screen-left.
+- After any seed, Reach (`light_field.radius`) no longer changes anything: it is read only in the `params_set: false` branch. That was already true after any emission edit in v1.57.0; the seed makes the moment invisible, because it changes no pixel. Edit Width (and Length) in the Emission block instead. The editor does not flag it.
+
+`projection.test.js` pins it: E1-E6 (the pool's values, px and % reach, `params_set` exactly, seeded = pool), E1r / E1u (the turned-plan direction, none unturned), E7 (seeded = pool exactly at 90 / 180 / 270 for three reach / falloff cases), E7s (the seed writes all four keys) and E7w (every emission writer in the shipped editor seeds first; an unseeded falloff handler fails it). The rest drive the shipped `_attachEditorListeners` on a stub DOM: E10 (clearing Width, Length or a turned plan's Direction on a pool card emits nothing and puts the value back; E10d: clearing an authored key still deletes it), E11 / E11s / E11o / E11d (the seed writes `length`, still paints the pool exactly at 0 / 90 / 270, and a first Shape change to oval starts at the pool's footprint), E12 / E12s / E12c / E12a (a per-entity Intensity, Shape or Direction edit on a pool card takes effect and leaves the other light exactly the pool, on `light_field: true`, bare `glow` and a 270 plan; every per-entity emission write seeds; clearing one does not; an authored block is left alone) and E13 (the "Global" placeholders). Removing the clear guard, the length seed, one per-entity seed or the new placeholder each fails its rows; seeding on a per-entity clear fails E12c. `glow-switch.html#firstEditKeepsPool(rot)` drives the real controls on a plan with two walls and compares pixel hashes; it also checks the seeded `length` and clears every row that only shows the pool (nothing emitted, the value comes back). `glow-switch.html#overrideEditApplies` sets a light's own Intensity on a `light_field: true` pool card in the real editor: the Shape list's first entry reads "Global (round)", the card block is seeded, the field equals the same config written by hand and is dimmer than the pool, and clearing the value seeds nothing. Before this, a new card switched on and nudged once went from the pool to cones on every light, and v1.57.0 had the same trap on every `light_field: true` card.
+
+A pre-existing gap the pool display makes easier to see: Reach is an `<input type="number">`, so a percent `light_field.radius` (the `'19%'` default included) renders as an empty field while Width shows `38%`.
+
+Because they are one feature, the editor presents ONE "Light Projection" section: a single switch ("Project light onto the plan", writing `glow.enabled`), an Emission block (`#glowSettingsGroup`, `glow.*`) and a Diffusion block (`#lfSettingsGroup`, `light_field.*`). Both blocks show exactly when projection is on (`_glowProjectsEffective`), at render in `_setDOMValues` and again in the switch's change handler, because the editor does not rebuild itself after its own change. The header reads "Light Projection — on" on the same predicate, and the switch handler rewrites it too (it used to be computed at render only, so a flip left the header and the switch disagreeing until the next render; `glow-switch.html#showWallsReachable` reads the header after flipping on and off). **Show walls (`cfgLfShowWalls`) is NOT in either block**: it sits at the end of the section, always visible, because `show_walls: always` is the one `light_field` option that still does something on a card that projects nothing (`_fieldCanvasNeeded`'s walls-only canvas). It was in the Diffusion block, which follows the switch, so on a card with the switch off -- the one card where `always` is the only reason to have a canvas -- it could not be reached. `projection.test.js` E8 / E9 pin the placement on the rendered template and `glow-switch.html#showWallsReachable` drives it (visible with the switch off, on and off again; writes `show_walls`; leaves `glow.enabled` alone). The Appearance sublabel's "Light Projection › Show walls" still names where it is (its case now matches the row label). (Two `light_field` keys live outside it, under **Appearance** -- `wall_color` and `wall_width`; see §8e for why that is placement rather than an exception.) Two peer sections with two "Enable" switches had led users to turn on Glow and never discover that diffusion is what makes wall shadows and colour mixing exact.
+
+Until v1.58.0 the section also had a **Renderer** select (Diffused / Classic) that wrote `light_field.enabled`, the Diffusion block showed only for the field, and Blur / Edge Softness rows greyed out as "(classic only)" under it. All of that went with the per-element renderer. No editor control writes `light_field.enabled` now: a hand-written `light_field: true` is kept (`_setLightFieldKey` rescues the shorthand) and still projects every unconfigured light. The editor still READS it in two places: `_glowProjectsEffective`, where it answers when `glow.enabled` is absent (the card's own rule, `_lightProjects`), and the section's initial expanded state. Blur and Edge Softness have no rows, and nothing in the editor deletes those keys. (The old '— diffused / classic' suffix was computed at render only; the '— on' suffix is also refreshed by the switch handler.)
 
 **The master switch is three-state, and that is what makes it work.** "Project light onto the
-plan" writes `glow.enabled`, and for a long time nothing on the diffused path read it: `_fieldActive`
-tests only `light_field.enabled`, so with the field on the switch's ONLY effect was picking a branch
-in `_getFieldEmitter`. Turning it off therefore did not stop the light -- it swapped the user's own
+plan" writes `glow.enabled`, and for a long time nothing on the field's path read it: `_fieldActive`
+then tested only `light_field.enabled`, so with the field on the switch's ONLY effect was picking a
+branch in `_getFieldEmitter`. Turning it off therefore did not stop the light -- it swapped the user's own
 emission values for the defaults, and a light with `intensity: 0.17` got 0.7 instead. Measured on the
 reporter's config: peak luminance 114 with the switch OFF against 28 with it ON, a ratio of 4.07
 against the predicted 0.7/0.17 = 4.12. Turning the feature ON made the plan dimmer.
@@ -1771,12 +1825,15 @@ against the predicted 0.7/0.17 = 4.12. Turning the feature ON made the plan dimm
 The fix is TWO INDEPENDENT PREDICATES, because there are two questions and `enabled` was answering
 both:
 
-- **Does this light project?** `enabled_set` + `enabled`. An AUTHORED false projects nothing; an
-  absent `enabled` means "never configured" and keeps diffusing, which is the documented
-  `light_field: true` one-liner and exactly what `getStubConfig` produces (it emits neither `glow`
-  nor `light_field`). Gating naively on `glow.enabled` would have turned the README's headline
-  install black, because `enabled: obj.enabled === true` collapses absent and false one statement
-  into the normalizer.
+- **Does this light project?** `enabled_set` + `enabled`. An AUTHORED value decides, false or true;
+  an absent `enabled` means "never configured" and defers to `light_field.enabled`, so the documented
+  `light_field: true` one-liner keeps diffusing every light. Gating naively on `glow.enabled` would
+  have turned the README's headline install black, because `enabled: obj.enabled === true` collapses
+  absent and false one statement into the normalizer. (This bullet used to add that an unconfigured
+  card is "exactly what `getStubConfig` produces". It emits neither `glow` nor `light_field`, so a
+  new card has never projected anything: in v1.57.0 it fell to the per-element renderer with glow
+  off, and now `_anyLightProjects` is false and it gets no field at all.) Since v1.58.0 this is one
+  helper, `_lightProjects`, below.
 - **What does it emit?** `params_set` -- did the user author any emission parameter -- and never
   `enabled`. This is what makes the switch **emission-neutral by construction**: it can turn a light
   on or off, but it cannot change what that light emits. Verified: `glow: {enabled: true}` with no
@@ -1791,10 +1848,120 @@ intensity-only override clear the card's switch. Overrides deliberately never se
 card with no `glow:` block plus a per-entity `intensity` would then take the card-level PIXEL
 defaults (cone, 60x80 px) and shrink from a `light_field.radius` pool to a sliver.
 
-**The gate lives in `_renderLightField`'s entity loop, NOT in `_fieldActive`.** That getter is read
-at eight sites and every one means "the field is the painter"; putting projection in it would swap
-renderers per light and strip the blend mode from a walls-only canvas instead of stopping the thing
-that paints. Walls are unaffected -- `_drawFieldWalls` runs after the loop.
+**Which lights project: one rule, `_lightProjects(id, gc)`** (since v1.58.0). With
+`gc = _getGlowConfig(id)` (card glow and that light's override merged), an authored `enabled` decides
+(`gc.enabled_set` -> `gc.enabled === true`), and with none, `light_field.enabled === true` does. Card
+`glow.enabled` and the override's `enabled` reach it through that one merge, so the override wins
+over the card and the card wins over `light_field`. `_renderLightField`'s entity loop asks it per
+light, after the on/off test (`state === 'on'` or a scene) and before anything is emitted.
+
+Before v1.58.0 the same answer was split across the two renderers, and the split is why the
+removal could be made exact. The field's loop skipped only an authored false, so on an
+`light_field.enabled: true` card it already meant "projects unless authored off" -- which is
+`_lightProjects` with `light_field.enabled` true, word for word. The per-element renderer drew a
+glow div wherever the merged `gc.enabled` was true, so on every other card it meant "projects iff
+authored true" -- which is `_lightProjects` with `light_field.enabled` not true. Every config
+therefore keeps the same SET of projecting lights; what changes is only who draws them, and only on
+the cards the per-element renderer used to draw.
+
+**`_fieldActive` answers for the CARD: is the field the painter at all?** It is
+`!_fieldFailed && _anyLightProjects() && _canvas2dOk()`. `_anyLightProjects` is true outright for
+`light_field.enabled: true`; otherwise it asks `_lightProjects` of every entity in
+`_config.entities` (the list the field loop walks), so the card-level answer and the per-light one
+come from ONE helper and cannot disagree. With `light_field.enabled` not true it is therefore exact:
+`glow.enabled: true` with every light overridden off, or an `enabled: true` override for an entity
+that is not on the card, projects nothing and gets no canvas and keeps its halos. (The first cut of
+v1.58.0 said yes to any authored `enabled: true` anywhere -- a second, looser spelling of the rule --
+and those two configs got an empty full-size canvas, an empty field pass per update and no halos; the
+review reproduced it in node.) The `light_field.enabled: true` short-circuit is deliberate and is the
+only place the answer is an upper bound: such a card keeps its canvas when every light turns out dark
+(`glow.enabled: false`, every light overridden off) and the loop paints nothing, which is what
+v1.57.0 did, whose getter read only that flag. That is what keeps those cards identical: for any
+`light_field.enabled: true` config `_fieldActive` reduces to the v1.57.0 getter
+(`!_fieldFailed && _canvas2dOk()` behind `lf.enabled`) and calls `_canvas2dOk` in the same cases, and
+the loop's gate reduces to the old one, and so does the halo gate. Measured on the owner's config
+(`plan_rotation: 270`, a 520 px card, 800x1280 at 2x), A-B-B-A: the field's pixels hash identically
+on v1.57.0 and v1.58.0, 0 of 2,599,226 differ, and both builds show no halo and no `.light-glow` on
+any marker. The answer is config-only, never state: which lights are on
+is the loop's question, and the markup must not depend on it. When no `enabled: true` is authored
+anywhere it asks no light at all.
+`.harness/projection.test.js [card.js] [baseline.js]` drives the matrix of `light_field` x card
+`glow.enabled` x override states (M1-M18, the memo P1-P5, the halos H1-H14) and, given a baseline
+build, checks that every `light_field.enabled: true` row gives v1.57.0's `_fieldActive`, projected
+set and halos, and lists the rest: against v1.57.0 only rows without that flag move, and in each the
+projected set is the same, only the painter (and with it the halos) changed. `glow-switch.html`'s
+`stillWorks()` checks a glow-only card (field active, no `.light-glow`) and an unconfigured one (no
+canvas, halos kept).
+
+It is memoized (`_projectsMemo`) on the identities of `_config`, `light_field`, `glow`,
+`glow_overrides` and `entities`, because the getter runs at several sites per update, once per marker
+in `_renderLightsHTML`. setConfig builds all five afresh; the card's own `_addLightToPlan` /
+`_removeLightFromPlan` replace `entities` with a new array; nothing on the card edits the others in
+place -- the editor writes its own copy and comes back through setConfig. A new path that edits one IN
+PLACE must clear `this._projectsMemo`, the same contract as `_watched` in the header.
+
+**A card that projects nothing pays nothing.** `_anyLightProjects` false means no
+`<canvas class="light-field">` at all (unless the walls need it, below), no blend tokens on
+`#canvas`, and a `.light-halo` on every icon-only and minimal-ui marker. That is every card without
+`light_field.enabled: true` on which no listed light projects -- a new card from `getStubConfig`, a
+card with no `glow.enabled: true` and no `enabled: true` override, and also `glow.enabled: true`
+with every light overridden off or an `enabled: true` override only for an entity not on the card.
+Before v1.58.0 such a card got no canvas either (the old getter was false) and its per-element path
+drew nothing, so it renders as it did.
+
+**The halo gate is per light** (since v1.58.0). `_renderLightsHTML` emits the `.light-halo` on an
+icon-only / minimal-ui marker unless `_fieldActive && (light_field.enabled === true ||
+_lightProjects(id))`: a light the field paints gets none, and on a card without
+`light_field.enabled: true` every other light keeps it. The halo is
+the icon modes' colour carrier, i.e. a second projected-light source, and left ungated it paints
+inside `.light`'s own stacking context, above the field canvas, so a light drawn both ways showed
+twice the glow and its halo escaped every wall. That is the reason a light the field paints must
+not have one, and it is no reason to strip a light the field does not paint. `light_field.enabled:
+true` cards are the exception, on purpose: there the gate reduces to v1.57.0's `!_fieldActive` (no
+halo anywhere while the field is live, even on a light overridden off), so those cards build the
+same markup. Every other card is one the per-element renderer used to draw, with a
+halo on every marker; now a light that projects trades its halo for the field's pool, and a light
+that does not (an override-only `{light.x: {enabled: true}}` card's other lights, or a light with
+"Disable glow" under `glow.enabled: true`) keeps its halo, as it did. The first cut of v1.58.0 kept
+the card-level `!_fieldActive`, and those non-projecting lights showed neither a pool nor a halo.
+
+Painting needs nothing new: `updateLights` finds `.light-halo` per marker and sets its box-shadow
+from that light's colour and state, and no halo CSS depends on the field, so a halo emitted for a
+non-projecting light on a live-field card is painted like any other. A projecting light has no halo
+element, so nothing paints it twice. The gate reads config only (`_fieldActive` is memoized and
+`_lightProjects` is config, never state), so the markup still never depends on which lights are on.
+`projection.test.js` H1-H14 pin it (both icon modes, override-only, a stale override, every light
+overridden off, the `light_field.enabled: true` cases, which the baseline section also checks
+against v1.57.0, no 2D canvas, the failure latch, and the gate's source); putting the card-level
+gate back fails four of them.
+
+`_fieldActive` is read at five sites, and every one means "the field is the painter": the canvas
+markup (`_fieldCanvasNeeded`), the blend tokens (`_canvasInlineStyle`), the halo gate in
+`_renderLightsHTML`, the wall editor's windowed field, and `_renderLightField`'s walls-only branch.
+**The per-light projection gate stays in the loop (and in the halo gate), NOT in the getter**, and
+that is unchanged from when it was written: folding the master switch into `_fieldActive` would strip
+the blend mode from a walls-only
+canvas and drop the field on a card whose lights are merely all off for now, instead of stopping the
+thing that paints. Walls are unaffected -- `_drawFieldWalls` runs after the loop.
+
+`_fieldCanvasNeeded` is `_fieldActive`, or (with a 2D canvas) wall edit mode, or
+`show_walls: 'always'` with walls configured. That second half is a walls-only canvas: no light, no
+blend tokens, `_renderLightField` clears it and draws the walls. Until v1.58.0 it was how a card on
+the per-element renderer saw its walls; now it is how any card that projects nothing does.
+
+**There is no fallback renderer.** With no 2D canvas, or once `_fieldFailed` latches, the card has
+no projected light: markers only, with a `.light-halo` on every icon-only and minimal-ui marker,
+because the halo gate gives every marker one while no field is live. A throw inside
+`_renderLightField` is caught in `_requestLightFieldDraw`, which latches `_fieldFailed`, warns once
+and still calls `_renderAll` so the DOM matches: the canvas goes unless the walls need it, and the
+halos come back. Nothing draws on a walls-only canvas while the latch holds
+(`_requestLightFieldDraw` returns on `_fieldFailed` before anything else), so after a failure the
+walls are not drawn either, as before. A `getContext('2d')` that returns null inside the draw latches
+the same flag WITHOUT a re-render, as it always did, so that card keeps its canvas with the last
+frame it drew, and no halos, until something else re-renders it. Both gaps -- the blank walls and
+the frozen frame -- predate v1.58.0 and are left as they were. setConfig clears the latch. Until
+v1.57.0 the per-element renderer took over at that point; measured above, it was the heavier and the
+broken one, so markers-only is the honest fallback rather than a lesser one.
 
 **The editor was lying in four places, and that is why the config was never applied.**
 `#glowSettingsGroup` was a DEAD id: one reference, a hardcoded `display:flex`, nothing ever hid it.
@@ -1802,7 +1969,7 @@ So the whole Emission block stayed visible and editable while the switch was off
 it was discarded -- the reporter had been tuning an Intensity that was never in effect, which is why
 turning the switch ON "made it dimmer". It was the first moment their own config applied. The header
 announced "Light Projection — diffused" whenever a renderer was set, regardless of the switch. The
-switch itself rendered `!!(g.enabled)`, so a legacy `light_field: true` card opened reading OFF while
+switch itself rendered `!!(g.enabled)`, so an existing `light_field: true` card opened reading OFF while
 visibly projecting -- and the user's first flip would then write an explicit false and go dark. And
 the per-entity switch had the same lie, unchecked for both "no override" and "explicitly off", so the
 first click on a light projecting by inheritance killed it. All four were then fixed to show the EFFECTIVE state.
@@ -1813,7 +1980,9 @@ three-state rule, so the file held THREE spellings of one predicate; when the pe
 stopped asking the question (see below) the helper was left with no callers at all while the
 duplicates lived on. Both now call it, and it is the single answer again -- the same drift this
 section was written about, forming again in miniature and caught by an audit rather than by a user.
-Verified across five configs that the header suffix and the switch agree in every cell.
+Verified across five configs that the header suffix and the switch agree in every cell. Since
+v1.58.0 the suffix is just "— on", on the same call; `glow-switch.html`'s `cardLevelAgreement` still
+checks the header and the switch agree, and `switchHonesty` that the switch reads the effective state.
 
 **The per-entity one has since been inverted to "Disable glow", and that removes the last of the
 ambiguity rather than papering over it.** The switch now asks one question -- is this light excluded? --
@@ -1843,8 +2012,9 @@ note appears for `true` and for neither of the other two states. The group's vis
 `_setDOMValues`, because the editor does not rebuild itself after its own change.
 
 **Absent brightness means FULL, and that is one helper on purpose.** `_brightnessRatio(attributes)`
-is the single answer to "how much light is this entity putting out", used by both renderers. The rule
-used to be written per-DOMAIN and inline at each of them -- scenes, switches and binary sensors got
+is the single answer to "how much light is this entity putting out", used by the field (and, until
+v1.58.0, by the per-element renderer too). The rule used to be written per-DOMAIN and inline at each
+of those two renderers -- scenes, switches and binary sensors got
 255, lights got 0 -- so a `color_mode: 'onoff'` bulb, which never reports the attribute, projected a
 stub while its own marker sat fully lit. Measured: painted energy 799278 against 15411785 for the
 same light at brightness 255, i.e. 1/19th, which is what "no projection of light" looked like. It was
@@ -1861,8 +2031,9 @@ non-numeric brightness would reach the emitter as NaN, propagate into the frame 
 sweep on NaN geometry. The value is clamped to [0,1] because an integration reporting 300 would
 overshoot the authored glow length.
 
-Safe because both renderers have already established the entity is ON -- `_updateGlow` early-returns
-and `_renderLightField` `continue`s for anything off -- so the fallback can never light a dark plan.
+Safe because the caller has already established the entity is ON -- `_renderLightField` `continue`s
+for anything that is not `on` (or a scene) before it reads the ratio -- so the fallback can never
+light a dark plan.
 Verified: an off light still paints 0. Two consequences worth knowing, both intended: an onoff light
 now casts real wall shadows (its emitter frame grows from a 10%-reach stub, so walls stop being
 culled), and `scale_with_brightness: false` users see no change at all, since that branch never read
@@ -1927,27 +2098,44 @@ not. Verified: with the flag off, 3200 lm still paints four times the energy of 
 compose rather than replace -- a dim 3200 lm bulb outshines a dim 800 lm one, and brightness still
 matters at a fixed lumen figure.
 
-**One seam per renderer.** The classic path scales `gc` ITSELF, in the resolved copy that already
-turns percentages into px, because `length` derives from `gc.length` and every shape case in the
-switch reads `gc.width` directly -- patching each use would have been a dozen sites and one of them
-would have been missed. The field path scales `width` and `baseLength` in `_getFieldEmitter`,
-including the no-glow-config branch that falls back to `light_field.radius`: a light diffusing on the
-default radius alone is still a fixture with a lumen rating, and leaving it out would make the setting
-work only for lights that happened to have a glow block. Both alphas are clamped to 1 before the
-exposure multiply, or a bright fixture would hand the canvas an out-of-range alpha.
+**One seam.** The field scales `width` and `baseLength` in `_getFieldEmitter`, including the
+no-emission-config branch that falls back to `light_field.radius`: a light diffusing on the default
+radius alone is still a fixture with a lumen rating, and leaving it out would make the setting work
+only for lights that happened to have a glow block. The alpha is clamped to 1 before the exposure
+multiply, or a bright fixture would hand the canvas an out-of-range alpha. (Until v1.58.0 there was a
+second seam: the per-element renderer scaled `gc` itself, in the resolved copy that turned
+percentages into px, because every shape case in its switch read `gc.width` directly.)
 
 `.harness/lumens.html` measures the invariant rather than asserting a pixel: `energyTracksLumens()`
 sweeps five figures and checks energy follows the ratio and NOT its square, `defaultIsInvisible()`
 pins the five ways of saying 800, `composesWithBrightness()` and `ignoresScaleFlag()` pin the
-interaction with the light's level, `classicRenderer()` covers the other renderer, and `extremes()`
-runs 1, 50 and 100000 lm for finiteness and for the hang the sweep is documented to be capable of
-(section 8b).
+interaction with the light's level, `glowOnly()` checks that a glow-only card (`glow.enabled` with
+`light_field` off) paints through the field (`_fieldActive`, no `.light-glow`) and paints exactly what
+the same card with `light_field` on does, and `extremes()` runs 1, 50 and 100000 lm for finiteness and
+for the hang the sweep is documented to be capable of (section 8b). `glowOnly()` replaced
+`classicRenderer()`, which measured the per-element renderer's `.light-glow` box.
 
-**Legacy (default).** `_updateAllGlows()` iterates lights and applies a `light-glow` div with shape, length, color, and optional wall-shadow mask. Wall masks are cached per `(entityId, wallConfigVersion, glow shape/size)`. When `_fieldActive`, `_renderLightsHTML` does not emit the div and `_updateAllGlows` returns immediately.
+**What a card that used the per-element renderer sees now.** Every config keeps the set of lights it
+projects (above); what changed is how they look, and all of it follows from the field's own model:
+additive colour, exact shadows, the canvas under every marker, gradients that end at the shape's own
+edge, no `blur` / `edge_softness`, no 400 ms opacity fade on a state change, and selection dimming as
+alpha x0.3 (the old rule pinned other glows at `opacity: 0.3 !important`, which made a glow authored
+below 0.3 BRIGHTER while something else was selected). A bare `glow: {enabled: true}` has
+`params_set` false, so it becomes the `light_field.radius` pool rather than the old 60x80 px default
+cone; nothing emulates that cone, because emulating it would make one config draw two different
+things depending on whether `light_field` is on. On icon-only and minimal-ui cards a light the field
+paints loses its `.light-halo`, as every light on a `light_field: true` card always did; a light that
+does not project keeps its halo (the gate is per light, above). Per-entity emission keys under a card
+`glow` with no emission key of its own are ignored (overrides never set `params_set`), where the old
+renderer honoured them; the editor's per-entity Shape / Direction / Intensity rows seed the card block
+before they write, so editing one makes all of them count. The gradient difference is analytic,
+not measured: the per-element CSS gradients ran to the box's farthest corner (`SQRT2` x the field's
+radius-1 gradient), so on the old renderer a shape delivered roughly 1.6-2x the light at
+`edge_softness` 0 (smooth 1.77, linear 1.59, exponential 1.84, sharp 1.99; uniform 1.00).
 
-**Light field (`light_field.enabled`).** One shared `<canvas class="light-field">` inside `#canvas`, between `.grid` and the `.light` markers. `.light-halo` (the icon-only / minimal-ui colour carrier) is gated on `!_fieldActive` alongside `.light-glow` — it is a second projected-light source, and left ungated it painted inside `.light`'s own stacking context (i.e. above the field canvas), double-glowing and escaping every wall. Each `.light` is its own stacking context (its glow sits at `z-index:-1` inside it), which is the structural reason the legacy glows can never merge — one surface fixes it. `_renderLightField()` draws every lit entity with `globalCompositeOperation='lighter'`, so overlapping colours add.
+**The light field.** One shared `<canvas class="light-field">` inside `#canvas`, between `.grid` and the `.light` markers, present while `_fieldCanvasNeeded`. `.light-halo` (the icon-only / minimal-ui colour carrier) is left off every marker the field paints, and off every marker of a `light_field.enabled: true` card while its field is live (the halo gate, above) — it is a second projected-light source, and left ungated it painted inside `.light`'s own stacking context (i.e. above the field canvas), double-glowing and escaping every wall. Each `.light` is its own stacking context, which is the structural reason the per-element glows (a `.light-glow` at `z-index:-1` inside it, until v1.58.0) could never merge — one surface fixes it. `_renderLightField()` draws every lit entity that `_lightProjects` with `globalCompositeOperation='lighter'`, so overlapping colours add.
 
-Shadows are exact: `_computeVisibilityPolygon` sweeps rays at every wall endpoint (±epsilon, which lets the polygon round a corner) and every footprint vertex, taking the nearest hit. It runs in a per-light **affine frame** — `screen = L + R(direction)·diag(sx,sy)·local` — in which every glow shape is a unit primitive (disc / trapezoid / rectangle / 72-gon), so one code path covers all eight shapes. Sound because visibility is affine-invariant. `_getFieldEmitter` builds that frame and deliberately mirrors `_updateGlow`'s DOM geometry so existing glow configs render identically. The gradient's radius is 1 local unit, the footprint's nominal edge, and it always was. The code used to scale the context around `createRadialGradient` to make it `SQRT2` (CSS `farthest-corner`), and `(50 + 40 sw)% x 70%` for `semicone`, but a canvas gradient is read through the transform in force when it is FILLED, not when it is created (the canvas spec says so, and Chrome agrees: a gradient created under `scale(2)` with r=10 has alpha 114 at 5px and 0 at 15px), so those radii never reached a pixel. `_fieldGradient` now creates radius 1 directly and paints the same pixels. Widening it would enlarge and brighten every glow on every existing card: a change of look, not a fix.
+Shadows are exact: `_computeVisibilityPolygon` sweeps rays at every wall endpoint (±epsilon, which lets the polygon round a corner) and every footprint vertex, taking the nearest hit. It runs in a per-light **affine frame** — `screen = L + R(direction)·diag(sx,sy)·local` — in which every glow shape is a unit primitive (disc / trapezoid / rectangle / 72-gon), so one code path covers all eight shapes. Sound because visibility is affine-invariant. `_getFieldEmitter` builds that frame and deliberately mirrors the box the per-element renderer's `_updateGlow` gave each shape (size, direction, offsets, origin), so a glow config lands where it always did; only the gradient inside it ever differed (below). The gradient's radius is 1 local unit, the footprint's nominal edge, and it always was. The code used to scale the context around `createRadialGradient` to make it `SQRT2` (CSS `farthest-corner`), and `(50 + 40 sw)% x 70%` for `semicone`, but a canvas gradient is read through the transform in force when it is FILLED, not when it is created (the canvas spec says so, and Chrome agrees: a gradient created under `scale(2)` with r=10 has alpha 114 at 5px and 0 at 15px), so those radii never reached a pixel. `_fieldGradient` now creates radius 1 directly and paints the same pixels. Widening it would enlarge and brighten every glow on every existing card: a change of look, not a fix.
 
 Frame sizes are quantized to 4px buckets. Solved polygons live in the card's own store,
 `_fieldPolys` (least recently used goes first, 2048 entries). Its key is CONTENT, not a version:
@@ -2485,7 +2673,7 @@ Door edits ride the ordinary `update` delta with a `door` field; `undefined` mea
 
 **Doors.** A wall with an `entity` only occludes in one state. `_normalizeGlowWalls` stamps `_door: {entity, blocks_when}` onto every emitted segment (so a box/polyline door applies to all its sides), and `_wallBlocks(seg)` decides per frame. Domain semantics are explicit because "open" is spelled differently per domain and a door `binary_sensor` reads `on` when OPEN, so `blocks_when: closed` blocks on state `off`. Unavailable/unknown/missing entities BLOCK -- a plan springing a hole because a sensor dropped off the network is worse than one staying solid.
 
-Three places have to know, or the feature is inert: `_prepareOccluders` skips non-blocking walls AND includes `_wallDoorStateKey()` in its cache key; `_visibilityPolygonCached`'s key includes the states of the doors within THAT light's reach (`_fieldDoorsInReach`), because a door change alters no geometry and the occluder token alone would serve a stale polygon; and `_isRelevantHassChange` watches `_wallDoorEntities()` (through `_watchedEntityIds()`, memoized on the `glow_walls` array's identity: every card-side wall edit, door included, commits a NEW array through `_commitWalls`), without which `updateLights` never runs on a door change and nothing redraws at all. `_fieldDoorsInReach` must stay the solver's own cull, number for number: the same local transform, the same reach bound and the same degenerate drop. A door the solver can see but the key cannot would be a stale shadow. So a door change re-solves only the lights within the door's reach, not every light on the plan. The legacy mask path filters and keys on it as well. `_drawFieldWalls` draws open doors dashed at reduced alpha.
+Three places have to know, or the feature is inert: `_prepareOccluders` skips non-blocking walls AND includes `_wallDoorStateKey()` in its cache key; `_visibilityPolygonCached`'s key includes the states of the doors within THAT light's reach (`_fieldDoorsInReach`), because a door change alters no geometry and the occluder token alone would serve a stale polygon; and `_isRelevantHassChange` watches `_wallDoorEntities()` (through `_watchedEntityIds()`, memoized on the `glow_walls` array's identity: every card-side wall edit, door included, commits a NEW array through `_commitWalls`), without which `updateLights` never runs on a door change and nothing redraws at all. `_fieldDoorsInReach` must stay the solver's own cull, number for number: the same local transform, the same reach bound and the same degenerate drop. A door the solver can see but the key cannot would be a stale shadow. So a door change re-solves only the lights within the door's reach, not every light on the plan. `_drawFieldWalls` draws open doors dashed at reduced alpha.
 
 **Corners are joints.** `_wallJointsAt(point, rect)` collects every wall endpoint within 1.2 screen px of a point, and an endpoint drag moves all of them, so dragging the corner of a traced room does not tear it open. The dragged joint's wall indices go into `_wallDrawState.skip`, which `_snapWallPoint` accepts as a Set so the corner cannot endpoint-snap onto itself. A multi-wall drag commits as ONE `update-many` delta rather than N updates, so the editor writes history once and fires one `config-changed`; `_applyOneWallUpdate` resolves each item's index by geometry at the moment it is applied, which matters because exploding a box mid-batch shifts every later index.
 
@@ -2520,12 +2708,19 @@ canvas percentages against `pt.rect`, that one change puts wall snapping, `_wall
 edits — and keeps px tolerances isotropic on screen. Config therefore never sees a rotated coordinate,
 which is why the delta protocol's identify-by-geometry still works.
 
-**Emission rotates at `_getGlowConfig`**, the single resolver all four consumers call — so the legacy glow,
-the light field and the wall editor cannot disagree, and defaults the normalizer filled in are covered.
-`_getFieldEmitter` must NOT rotate them again. `direction` shares a sign with the plan turn: CSS `rotate()`
-is clockwise on screen, so direction 90 points LEFT (the config comment claiming "90=right" is wrong —
-measured). Offsets are applied OUTSIDE that rotate in the transform list, so they live in plan axes and
-turn as a displacement, not an angle.
+**Emission rotates at `_getGlowConfig`**, the single resolver — called once per light by
+`_renderLightField`'s loop, which hands the result to `_lightProjects` and `_getFieldEmitter`, and by
+`_lightProjects` itself when it is asked without one (`_anyLightProjects`' walk, the halo gate), which
+reads only `enabled` — so the card's field and the wall editor's windowed copy of it cannot disagree,
+and defaults the normalizer filled in are covered. (Until v1.58.0 it had four callers: the field, the
+glow markup, `_updateGlow` and `_updateAllGlows`.)
+`_getFieldEmitter` must NOT rotate them again. `direction` shares a sign with the plan turn: the field
+turns a directional shape's local +Y (down) by `direction` in its y-down frame, which is clockwise on
+screen, so direction 90 points LEFT (the config comment claiming "90=right" is wrong — measured; the
+per-element glow before v1.58.0 did the same with a CSS `rotate()`). Offsets are added in screen axes
+after the light is placed (`_getFieldEmitter`), not in its rotated frame, so they live in plan axes and
+turn as a displacement, not an angle. The editor's pool seed leans on this: `360 - plan_rotation` is
+the one `direction` that `_getGlowConfig` turns back to exactly 0 (§8, the pool / cone cliff).
 
 **The plan image turns on the existing `.canvas::before` layer**, so the markers, canvases and controls
 stacked above it stay put. 180 is a plain `rotate(180deg)`. A quarter turn needs the layer sized to the
@@ -2620,14 +2815,19 @@ apart now write light_field keys, and a `const` declared at the bottom of
 a temporal-dead-zone `ReferenceError` -- that was wrong, and adversarial review caught it: the
 Appearance bindings call it from inside deferred callbacks that run on an event, long after the
 const initializes. The reason is reach, not a dead zone.) It rescues the `light_field: true`
-shorthand, and unlike `_setThemeKey` it does NOT treat `false` as a delete -- `enabled: false` is
-a real value that selects the classic renderer.
+shorthand -- clobbering it with `{}` would turn projection off for every unconfigured light the first
+time any Diffusion control is touched -- and unlike `_setThemeKey` it does NOT treat `false` as a
+delete: a stored false is a value, not an absence. Until v1.58.0 that false selected the classic
+renderer and the Renderer select wrote it; no control writes `enabled` now, and a hand-written
+`enabled: false` only means "do not force projection on" (`_lightProjects`).
 
 **The YAML gate had to widen.** It emitted the `light_field` block only when `enabled` was true,
-so a classic-renderer user's wall colour vanished from their own YAML -- and walls are drawn on
-that renderer too, both while placing them and under `show_walls: 'always'`. It now emits when any
-key differs from its default, with `enabled: true` written only when true: emitting it
-unconditionally would switch a classic user to diffusion the moment they pasted their YAML back.
+so a card that leaves projection to `glow.enabled` (then: a classic-renderer card) lost its wall
+colour from its own YAML -- and walls are drawn there too, both while placing them and under
+`show_walls: 'always'`. It now emits when any key differs from its default, with `enabled: true`
+written only when true: emitting it unconditionally would turn projection on for every light without
+an authored `enabled` the moment the user pasted their YAML back (before v1.58.0: switch a classic
+user to diffusion).
 
 The gold selection stroke and the white/blue endpoint handles stay hardcoded. They are editor
 chrome that says which wall is selected and where the grab points are; a user who set them to
@@ -2761,8 +2961,8 @@ the layout is already clean: 0-0.1 ms at 1x.
 `_renderLightField` numbers every draw of the card's OWN field (`_fieldDrawSeq`; never the full-size
 editor's canvas, which passes a `view`) and records the box it sized and drew it for
 (`_fieldDrawn = {w, h, seq}`), measured as `_planRect` measures it. The callback consumes the note
-first (`_takeCanvasRepaint`). It skips `_updateAllGlows` and `_requestLightFieldDraw` only when all of
-these hold:
+first (`_takeCanvasRepaint`). It skips `_requestLightFieldDraw` only when all of these hold (until
+v1.58.0 it skipped `_updateAllGlows` with it):
 
 - the field has been drawn since the note (a newer `seq`). The rAF that draws runs before
   ResizeObserver delivery in the same rendering update;
@@ -2775,7 +2975,7 @@ the full pass and is redrawn at A, exactly as before.
 
 **Walls in a `wall_color` still get one more field draw.** When `light_field.wall_color` is set and
 the walls are drawn (`show_walls: 'always'`, or wall mode), a skipped notification still calls
-`_requestLightFieldDraw()` (not `_updateAllGlows`). The canvas resolves that colour against its own
+`_requestLightFieldDraw()`. The canvas resolves that colour against its own
 element, so a CSS system colour (`CanvasText`, ...) follows the element's `color-scheme`. A fresh
 canvas, which every mount, attached `_renderAll` and attached setConfig makes, is first drawn before
 the style pass that gives it its computed scheme, so under a dark scheme that draw strokes the walls in
@@ -2787,7 +2987,7 @@ test is on the config, not on the colour, so a literal `wall_color` (`#ff0000`) 
 field's draw key includes the resolved wall colour (§8), so that draw paints only when the colour
 changed. A config without `wall_color` (the default grey is a literal) keeps the whole saving.
 
-It still runs `_syncRooms` and `_placeFloatingControls`. The skipped pair was a second full field
+It still runs `_syncRooms` and `_placeFloatingControls`. The skipped draw was a second full field
 draw per load, move and attached re-render. On a config without `wall_color`, field draws went from 2
 to 1 at load, from 6 to 3 over three moves, and from 6 to 3 over three setConfigs. Over six move,
 resize and setConfig cases the field pixels hash identically to before.
@@ -2797,15 +2997,13 @@ made for another box. The dedupe cannot stand in for the repaint: without `_repa
 is no note, so the notification takes the debounced full pass exactly as described above.
 `abRemount` still proves the delta, and `observerTally` is still 1/1/1/1.
 
-**Legacy glows are deduped too whenever the field canvas exists for the walls**
+**A card that projects no light is deduped too whenever the field canvas exists for its walls**
 (`light_field.show_walls: 'always'`, or wall mode): the note needs only a field element, and the
-wall-only draw is numbered like any other. The `_updateAllGlows` the skip drops then repeats the one
-the noted repaint already ran at the same box, so every value is identical, but `_updateGlow` runs
-once after a mount instead of twice. That changes the ORDER of the declarations in each `.light-glow`'s
-`style.cssText` until the next full glow pass: `mask-size` trades places with the declaration after it
-(`border-radius`, or `clip-path` on a clipped shape) on about four glows in five. Every value is the
-same, so nothing renders differently, but a harness that hashes raw cssText must sort the declarations
-first. A legacy-glow card with no field canvas has no note and is unchanged.
+walls-only draw is numbered like any other, so the skip drops a walls-only redraw of a box already
+drawn. With no canvas there is no note, every notification takes the full pass, and its
+`_requestLightFieldDraw` returns at once. (Until v1.58.0 this paragraph was about the per-element
+glows: the skip also dropped a repeat `_updateAllGlows`, which reordered declarations in each
+`.light-glow`'s `style.cssText` without changing a value.)
 
 A skipped notification is not a leading edge either: `_glowResizeLast` is left alone, so a real resize
 in the next 250 ms paints at once rather than on the 150 ms trailing timer. Resizing 5-10 frames after
@@ -2853,7 +3051,7 @@ throw in the clip's set-up, or in a fill before that fill's own `save()`, cannot
 the clip behind for the next repaint's clear and wall strokes. The error still propagates. The one
 `restore()` does NOT cover a throw inside `_fillFieldPolygon` after its own `save()`
 (`_fieldGradient`, `_fieldPolyMeta`, the path): it pops the fill's save, and the region's clip stays
-on the scratch. That draw latches `_fieldFailed` (the classic glow takes over until a `setConfig`
+on the scratch. That draw latches `_fieldFailed` (markers only, no projected light, until a `setConfig`
 clears it), and the clip goes with the scratch at its next release: the hide, teardown, 30 s idle,
 or the resize the recovering `setConfig`'s first draw makes, its new canvas starting at 300x150. It
 reaches a later partial repaint only if the field's backing store is exactly 300x150 and the
@@ -2929,7 +3127,7 @@ affects the editor preview.
 
 This exists because `--label-bg` is structurally translucent in the default `theme_mode: auto`: `--label-bg` → `--surface-elevated` → `color-mix(in srgb, var(--surface-primary) 87%, var(--text-primary))`, and `--surface-primary` is `var(--ha-card-background, ...)`. color-mix's result alpha is the weighted mean of its operands', so a glass theme with `--ha-card-background: rgba(255,255,255,0.08)` yields `0.87*0.08 + 0.13 = 0.1996` — a 20%-opaque label that the projected light reads straight through. `theme.glass: true` does the same thing deliberately (`--label-bg: color-mix(... 70%, transparent)`).
 
-**Dimming never goes on `.light` itself.** Group `opacity` (and `filter`) on the marker composites its ENTIRE subtree, label included, so an opaque label background is powerless against it — an off light at `opacity: 0.55` renders its solid label at 55% and a neighbouring lamp's projected light shows straight through the name. The off / selected-off / unavailable / has-selection states therefore set `--light-dim` and `--light-desat` tokens, consumed by `.light::before`, `::after`, `.light-glow`, `.light-halo` and `.light-icon` — never by `.light-label` or `.light-status-badge`.
+**Dimming never goes on `.light` itself.** Group `opacity` (and `filter`) on the marker composites its ENTIRE subtree, label included, so an opaque label background is powerless against it — an off light at `opacity: 0.55` renders its solid label at 55% and a neighbouring lamp's projected light shows straight through the name. The off / selected-off / unavailable / has-selection states therefore set `--light-dim` and `--light-desat` tokens, consumed by `.light::before`, `::after`, `.light-halo` and `.light-icon` (and `.light-glow`, until v1.58.0) — never by `.light-label` or `.light-status-badge`.
 
 `filter` is deliberately NOT applied to the icon by that shared rule: `.light > .light-icon` (two classes) would outrank the icon's own one-class `.light-icon-mdi` drop-shadow (standard mode; the icon modes' rules carry three classes, set `filter: none` and outline with a stroke) and wipe it, so icons dim by opacity only and `has-selection` sets a `--light-dim` as well as a `--light-desat` to compensate.
 
@@ -2969,7 +3167,7 @@ omission, fixed alongside.
 
 `_normalizeBackgroundImage` gained `fit`, `rendering` and `auto_aspect`. Default `background-size` is now `contain` (was `cover`, which cropped every plan). With `auto_aspect` (default on) `_applyBackgroundAspect()` measures the image via a static `_imageSizeCache` shared across cards and sets `aspect-ratio` + `height:auto` **inline on `#canvas`** — not through `_renderAll`, so a late image load does not wipe the DOM and any in-flight gesture. It stands down only when the user sets `aspect_ratio` or `auto_aspect: false`. `canvas_height` deliberately does NOT veto it — `getStubConfig` used to stamp `canvas_height: 450` into every UI-added card, so treating it as a veto meant the fix never engaged for the commonest setup, and those users got letterbox bars from the new `contain` default instead of the old crop. `canvas_height` is now the fallback for "no image / probe failed / probe in flight", and `getStubConfig` no longer emits it.
 
-Two hardening notes on the sweep: the angular step is floored at `PI/256` and the emitter frame clamped to 20000px, because `glow.width` is only validated as finite-and-positive and a value like 1e17 drove `2*acos(1 - 0.75/rPx)` to underflow to exactly 0 — an endless loop that hung the browser. And `_parseColorToRGB` now returns null instead of `{r:NaN,...}` for a 6-character non-hex string, which used to reach `addColorStop` as `rgba(NaN,...)` and throw. `_fieldFailed` un-latches on `setConfig` and forces a re-render so the legacy glow it displaced actually resumes.
+Two hardening notes on the sweep: the angular step is floored at `PI/256` and the emitter frame clamped to 20000px, because `glow.width` is only validated as finite-and-positive and a value like 1e17 drove `2*acos(1 - 0.75/rPx)` to underflow to exactly 0 — an endless loop that hung the browser. And `_parseColorToRGB` now returns null instead of `{r:NaN,...}` for a 6-character non-hex string, which used to reach `addColorStop` as `rgba(NaN,...)` and throw. `_fieldFailed` un-latches on `setConfig`, which re-renders, so a config change retries the field. (Until v1.58.0 that re-render was also what let the per-element glow the failed field had displaced resume; since then there is no other renderer, and a failed field shows markers only until the next setConfig, §8.)
 
 ---
 
@@ -2998,7 +3196,7 @@ _renderAll()
   ├─ _attachEventListeners()
   ├─ _updateControlValues() (initial)
   ├─ updateLights()
-  ├─ _noteCanvasRepaint() (attached only: the observer's first notification may skip glows + field)
+  ├─ _noteCanvasRepaint() (attached only: the observer's first notification may skip the field draw)
   ├─ _refreshEntityIcons()
   ├─ _updateSeparatorVisibility() (rAF)
   └─ _subscribeTemplates() (with generation guard)
@@ -3013,7 +3211,7 @@ updateLights()
   ├─ _placeFloatingControls()  (fits while .visible, or until the hiding fade's window ends)
   ├─ _refreshEntityIcons()  (only while !_iconsSettled)
   ├─ _updateCanvasElements()
-  ├─ _updateAllGlows()
+  ├─ _requestLightFieldDraw()  (rAF-coalesced; returns unless _fieldCanvasNeeded)
   └─ _repositionLabels()  (returns before measuring when no label shows)
 ```
 
