@@ -2,7 +2,7 @@
 
 ## Project Structure Overview
 
-**Single-file architecture.** The whole card lives in `/home/user/hass-spatial-lights-card/hass-spatial-lights-card.js`. It's a Web Component that extends `HTMLElement` (`class SpatialLightColorCard`), plus a sibling editor (`class SpatialLightColorCardEditor`).
+**Single-file architecture.** The whole card lives in `hass-spatial-lights-card.js` at the root of this repository. It's a Web Component that extends `HTMLElement` (`class SpatialLightColorCard`), plus a sibling editor (`class SpatialLightColorCardEditor`).
 
 > ℹ️ Anchors below are **function/identifier names** rather than line numbers — line numbers drift constantly. Use `grep -n` to jump to a name (e.g. `grep -n '_renderAll' hass-spatial-lights-card.js`).
 
@@ -123,9 +123,12 @@ the config, §8c-i). Three call sites, and only three:
    stays where it was. Nothing is ever dropped.
 4. **Every empty legacy map is omitted**, not only the ones pack emptied. Otherwise clearing a
    light's last label in the editor would leave `label_overrides: {}` at the top of a grouped
-   config. (A cleared value INSIDE an entry is not cleaned: the editor's old habit of leaving
-   `glow: {}` after clearing a glow field now shows on the light's entry instead of in
-   `glow_overrides`.)
+   config. (Pack does not clean a value INSIDE an entry. An empty `glow: {}` on a light's entry
+   used to come from the editor's per-light Shape, Custom shape, Direction and Intensity rows,
+   which deleted their key on clear and left the emptied object behind. Since v1.60.0 those
+   four clears go through `pruneGlowOverride(entity)` in `_attachEditorListeners`, which
+   deletes the light's override once it holds nothing; a `{}` typed by hand is still saved as
+   typed, and the normalizer ignores it.)
 5. A legacy map that is not an object is left as it is. A blank or non-string id is never grouped,
    since unpack would drop the entry.
 6. Extras are deep-cloned, go after the known keys, and can neither rename the entry (`entity`) nor
@@ -166,17 +169,23 @@ A per-entity map with any other name is invisible to S4.
 
 **What else changed with it.** `getStubConfig` no longer emits `positions: {}` or the six empty
 `*_overrides` maps it used to (a card saved straight from the picker would otherwise keep seven
-empty blocks the editor never writes; it normalizes exactly as before). The forced-on glow hint in
+empty blocks the editor never writes; it normalizes exactly as before). Since v1.60.0 it emits
+`light_field: { enabled: true }` as well, so a card fresh from the picker projects light (the
+documented one-liner) instead of drawing none. The forced-on glow hint in
 the editor says `enabled: true in its glow settings` rather than naming `glow_overrides`, so it
-reads right in both forms. `_generateYAML`, the card's old YAML export, still writes the legacy
-shape from the normalized `_config`; nothing can open that window, and if it is ever revived its
-output should go through `packEntities`. It still RUNS on every full render (`_renderAll` fills the
-hidden modal), so a throw in it is a card that never draws: its `color_overrides` loop read
-`val.state_on` off a null value, and YAML `color:` with nothing after it -- easy to type on a grouped
-entry, and possible in the old map since forever -- stopped the card loading on v1.58.0 and G1 alike.
-The loop now skips a null or undefined value, as every other colour reader already did
-(`_resolveEntityColor`, `_explicitOffColor`, the editor's fields), so a null colour draws exactly what
-no colour draws (measured in Chrome: same field hash, markers and labels, 0 errors).
+reads right in both forms.
+
+**The old YAML export is gone (v1.60.0).** `_generateYAML`, its hidden modal (`_renderYamlModal`,
+`#yamlModal`, `#closeModal`, `_yamlModalOpen`) and their CSS were deleted: nothing had opened that
+window since upstream, and its output was stale (no glow, no per-entity glow, no rotation, no
+effect presets). It still RAN on every full render, though, because `_renderAll` filled the hidden
+modal, so a throw in it was a card that drew but never bound its listeners. Two such throws were
+reachable: its `color_overrides` loop read `val.state_on` off a null value (YAML `color:` with
+nothing after it, fixed in v1.59.0 by skipping null), and a canvas element with a non-string `id`
+(YAML `id: 5`) still made it throw in v1.59.0, leaving a card that drew and ignored every tap.
+Both are moot now. A null colour still draws exactly what no colour draws, as every colour reader
+(`_resolveEntityColor`, `_explicitOffColor`, the editor's fields) already skipped it. HA's own code
+editor round-trips the config; a future export would have to go through `packEntities`.
 
 **Rollback is one-way.** v1.58.0's setConfig accepts a grouped config, but it can throw an uncaught
 TypeError (`entity.split is not a function`, `_isSelectableEntity`: `_roomLights` on a `room_tap`
@@ -195,7 +204,8 @@ it and was not chosen: the owner locked "the editor always saves the grouped for
 (synthetic ids only): the mapping against setConfig and the editor (S1-S5), unpack (U1-U12, U12
 the `unnamed` collector), pack (P1-P7, P7 writing `unnamed` back), the round trips over a corpus
 plus 550 seeded fuzz configs (R1-R4, R4 losing no unnamed entry), the card's `_config`, wall hash
-and panel key for legacy, grouped and mixed forms, the null-colour guard in `_generateYAML` (C7),
+and panel key for legacy, grouped and mixed forms, that a null colour is read as no colour (C7;
+its `_generateYAML` half runs only against a build that still has the export),
 and with a v1.58.0 baseline every legacy config against the baseline's (C1-C7), and the editor's
 two setConfig paths, the conversion on first save, the echo, the writers, extras,
 prune/undo/Cancel, and that an entry naming no light rides every save (E1-E9). Harness pages that read
@@ -205,26 +215,41 @@ maps the grouped form no longer has.
 
 ---
 
-## 1. Slider Controls Rendering
+## 1. Control Panel Rendering
 
-**Renderers:** `_renderControlsFloating(visible, controlContext)` and `_renderControlsBelow(controlContext)`. Both emit the same children: the colour bars (`_colorBarsHTML` — preview swatch, tint, hue), two `<input type="range">` sliders (brightness 0-255, temperature in `tempRange.min..max`), and a `.presets-row` = power toggle (`_renderPowerToggle`, gated by `show_power_button`) + `.power-separator` + `.presets-area`. The row carries `.has-presets` (set at render and kept in sync by `_refreshColorPresets`); without it the separator and the empty presets area are `display: none`, leaving just the toggle.
+**Renderers:** `_renderControlsFloating(visible, controlContext)` and `_renderControlsBelow(controlContext)`. Both emit, in this order: the colour bars (`_colorBarsHTML`), the switch-only segment (`_renderSwitchOnly()`, §7a; hidden unless the container carries `switch-only-mode`) and the `.presets-row`. The floating one puts the grip (`.cf-grip`, §7) first and, with `room_tap`, the room caption (`.cf-room`, §4a) after it. `updateLights` never re-renders the panel: capability shaping, switch-only mode and the presets are class toggles and `innerHTML` swaps on the existing elements (§7a, §7b).
 
-**Power toggle:** `<button class="power-toggle" id="powerToggle">` at the start of `.presets-row` — the slot beside the wheel on mobile / under the sliders on desktop, whose height the 128 px wheel already sets — so it costs neither slider width nor card height. `_getPowerState(controlled)` classifies the available light/switch/input_boolean subset as `on` / `off` / `mixed` / `none` (→ disabled); `_updatePowerToggle` syncs class, `aria-pressed` (`mixed` for partial) and the label from `_updateControlValues`. Click calls `_toggleSelection(_getControlledEntities())` — the same any-off → all-on rule as the Space key.
+**The bars (`_colorBarsHTML(avgState, tempRange)`)** are four `<input type="range" class="color-bar-input ...">`, each in its own `.color-bar-slot`, inside `.color-bars`:
 
-**Layout modes:**
-- Desktop (`@media (min-width: 769px)`): CSS Grid 2×2. Color wheel `grid-column: 1; grid-row: 1/3`; sliders top-right; `.presets-row` bottom-right (presets wrap inside it).
-- Mobile (`@media (max-width: 768px)`): flex-wrap row. Wheel order 1, `.presets-row` order 2 with `max-width: calc(100% - 140px)`, sliders order 3 at full width.
-- Floating vs below: `controls_below: true` (default) renders the controls block after the canvas; otherwise they're absolutely positioned over the canvas with mobile-aware insets.
+- `brightnessSlider`, `BRIGHTNESS_MIN` (1) to 255, first in the DOM. Its slot and input carry `.vertical`, which stands it upright on the left (§7).
+- then a `.color-bar-col` holding `hueSlider` (0-359), `tintSlider` (0-100: 0 is the vivid end, 100 is white, so saturation is `100 - tint`) and `temperatureSlider` (`tempRange.min..max`).
 
-**Slider gesture (`_bindSliderGesture`):** Pointer-down captures and immediately calls `_applyPointerValue(el, clientX)`. Pointermove follows the finger, with a 6 px / `dy > dx` heuristic that releases capture and reverts the value when the user is actually trying to scroll the page. Pointerup commits via `_handleBrightnessChange()` or `_handleTemperatureChange()`. The active gesture is recorded in `this._activeSliderGesture` so `_updateControlValues` skips clobbering the value while the user's finger is down. Keyboard-driven `change` events commit through `_scheduleSliderCommit` (150 ms trailing debounce).
+There is no preview swatch and there are no separate brightness or temperature sliders: the brightness TRACK is the preview, painted through `--bar-preview` from `dimPreviewRGB` of the selection's colour, or of `WHITE_RGB` when it has none (§7). The ids are the JS contract and the classes (`slot-brightness` / `slot-hue` / `slot-tint` / `slot-temp`, `.vertical`) are the CSS one; no id appears in a selector. With no colour in the selection the HUE thumb still starts at the picker's default `[255,165,0]`; that is only where the thumb waits, and the brightness track does not use it.
 
-**Service-call throttling:** Live mouse drags on the mini wheel go through `_applyColorWheelSelectionLive` (leading+trailing throttle, ~7 calls/sec); the pointerup commit calls `_applyColorWheelSelection` directly after `_cancelLiveWheelThrottle()` so a stale trailing color never lands after the final one.
+**`.presets-row`** = power toggle (`_renderPowerToggle(controlContext)`, gated by `show_power_button`) + `.power-separator` + `.presets-area`. Two classes, both set at render and kept in sync by `_refreshColorPresets`:
 
-**Theming:** `_themeTokens()` emits the `:host` CSS custom properties per `theme_mode` (`auto` maps HA theme variables with the original dark palette as fallbacks and derives elevation surfaces via `color-mix`; `dark`/`light` are fixed palettes), then appends user `theme.*` overrides. In auto mode without a `card_background` override, the `ha-card` background is NOT overridden so native theme styling (incl. glass backdrop-filter) applies. All components consume tokens only — never hardcoded colors.
+- `.has-presets`. Without it the separator and the empty presets area are `display: none`, leaving just the toggle.
+- `.is-empty` (since v1.60.0): no presets AND no power toggle. It is `display: none`, because a 0px row is still a flex item and cost the panel one gap. A JS class, not `:has()`, which needs Safari 15.4. In switch-only mode the toggle is hidden with the bars, so the CSS also hides `.presets-row:not(.has-presets)` there.
+
+**Power toggle:** `<button class="power-toggle" id="powerToggle">` at the start of `.presets-row`, under the bars, so it costs the bars no width. `_getPowerState(controlled)` classifies the available light/switch/input_boolean subset as `on` / `off` / `mixed` / `none` (→ disabled); `_updatePowerToggle` syncs class, `aria-pressed` (`mixed` for partial) and the label from `_updateControlValues`. Click calls `_toggleSelection(_getControlledEntities())` — the same any-off → all-on rule as the Space key.
+
+**Layout:**
+- **One layout at every width.** Both panels are flex columns (`gap: 12px`, `align-items: stretch`): bars, segment, presets row. `.controls-below` is `display: none` until `.visible`. There is no desktop grid and no `@media (min-width: 769px)` rule; both went with the wheel.
+- **The bars are a flex ROW** with `align-items: stretch`, which is what makes the upright brightness slot exactly as tall as the column beside it (§7). `.color-bars.flat` (fewer than three bars, §7b) turns the row into a column.
+- **Phones (`@media (max-width: 768px)`) only reorder and centre.** `.color-bars` gets order 1 and full width; `.presets-row` order 2, `flex: 0 1 auto`, `align-self: center`, `justify-content: center`; `.presets-area` drops its `-4px` desktop offset and centres; `.controls-below.visible` restates its column; markers are capped at 50px (`--light-size`). The row used to carry `max-width: calc(100% - 140px)`, room for the 128px wheel beside it. The wheel went and the cap stayed: at 375px with `controls_below` that cap left the row 195 of 335px and the panel 72-108px taller (measured before v1.60.0 removed it). The query asks about the VIEWPORT, so it also matches a 768px tablet; nothing in it may size the floating panel (§7, "The panel's width is a question about the CARD").
+- **Narrow cards** are `@container sle-card (max-width: 380px)` and `(max-width: 260px)`: they shrink the floating panel's padding, gaps and `--bar-slot-pad` and let its presets row wrap. They sit AFTER the media query on purpose (§7).
+- **`.controls-floating.tight`** (set by `_fitFloatingControls`, §7) trims only the vertical padding (to 8px) and the gap (to 7px).
+- **Floating vs below:** `controls_below: true` (default) puts the panel after the canvas, in flow. Otherwise it is absolutely positioned inside `#canvas` at `width: min(420px, calc(100% - 20px))`, its height capped by `CF_VIEWPORT_INSET`, and it tracks the selection (§7).
+
+**Bar gesture (`_bindSliderGesture(el)`, all four bars):** One pointer owns a bar; a second pointerdown is ignored. Pointerdown captures and immediately calls `_applyPointerValue(el, clientX, clientY)`, which MEASURES the bar's box and reads `clientY` up from the bottom on the upright bar, `clientX` on the others. Pointermove follows the finger. Once the pointer has moved 6px, movement mostly ACROSS the bar (whichever way the bar runs) puts the value back and ends the gesture; the bars are `touch-action: none`, so this is a revert, not a scroll hand-off (§7). Pointerup (and pointercancel) commits: `_handleBrightnessChange()` / `_handleTemperatureChange()`, or `_applyColorWheelSelection` for hue and tint. `this._activeSliderGesture` (`'brightness'` / `'temperature'` / `'color'`) makes `_updateControlValues` leave that bar alone while the finger is down. Keyboard `change` events commit through `_scheduleSliderCommit` (150 ms trailing debounce).
+
+**Service-call throttling:** Live drags on the hue or tint bar go through `_applyColorWheelSelectionLive` (leading + trailing throttle, `LIVE_APPLY_INTERVAL` 150 ms, ~7 calls/sec). The release commit calls `_cancelLiveWheelThrottle()` first, so a stale trailing colour never lands after the final one, and skips the send when the last live apply already sent that exact colour (`_lastLiveWheelRgb`). Brightness and temperature send nothing until release. The method names still say "wheel"; they serve the bars now.
+
+**Theming:** `_themeTokens()` emits the `:host` CSS custom properties per `theme_mode` (`auto` maps HA theme variables with the original dark palette as fallbacks and derives elevation surfaces via `color-mix`; `dark`/`light` are fixed palettes), then appends user `theme.*` overrides. In auto mode without a `card_background` override, the `ha-card` background is NOT overridden so native theme styling (incl. glass backdrop-filter) applies. Components are meant to consume tokens only. Known exceptions, all from upstream: the effect, script and adaptive buttons' `rgba(255,255,255,…)` rings and icons, the preset separators, and the power toggle's `.on` text (`#fff`). They read poorly under `theme_mode: light`; the switch-only segment (§7a) shows the token-based way.
 
 **Visual updates:**
 - `_updateSliderVisual(el)` — sets `--slider-percent` / `--slider-ratio` from `value`/`min`/`max`.
-- `_updateControlValues(controlContext)` — full sync to averaged state, plus capability SHAPING via `_getControlCapabilities()`: `.hide-brightness`/`.hide-rgb`/`.hide-temp`/`.hide-col`/`.flat` on `.color-bars`, `.vertical` on the brightness input and its slot, `disabled` on the two gated sliders, `.no-rgb-support`/`.no-temp-support`/`.no-brightness-support` on the controls container (those still only dim PRESETS). The temperature slider's warm-to-cool gradient is a static CSS background — it's a visual affordance, not a precise color readout.
+- `_updateControlValues(controlContext)` — full sync to averaged state, plus capability SHAPING via `_getControlCapabilities()`: `.hide-brightness`/`.hide-rgb`/`.hide-temp`/`.hide-col`/`.flat` on `.color-bars`, `.vertical` on the brightness input and its slot, `disabled` on the two gated bars, `.no-rgb-support`/`.no-temp-support`/`.no-brightness-support` on the controls container (those still only dim PRESETS). The temperature bar's warm-to-cool gradient is a static CSS background — it's a visual affordance, not a precise color readout.
 
 ---
 
@@ -276,7 +301,8 @@ and a tap the two whose flag flipped, instead of all of them on a ~60-light plan
 at a 6x CPU throttle, ~7.7 ms per pass). This is sound only while nothing outside `updateLights`
 writes a marker's classes, inline styles, aria attributes or badge (grep-verified). A new path that
 does must drop that marker's entry (`this._markerPaint.delete(el)`), or the next pass treats it as
-already painted. The uncalled `_rerenderLightsForDisplayMode` is such a path if it is ever revived.
+already painted. (The uncalled `_rerenderLightsForDisplayMode` was such a path; it was deleted in
+v1.60.0.)
 `_renderAll` must keep building fresh markers on every config change; if it ever starts reusing
 `.light` elements across a config change, it has to reset `_markerPaint`.
 
@@ -293,7 +319,7 @@ inserts one must do the same. Two consequences: an icon that loses its SVG with 
 last full check rather than the newest hass (HA's `ha-icon` has no `hass` property, so that expando
 only holds one old hass object in memory).
 
-**Color resolution:** `_resolveEntityColor(id, isOn, attributes)` consults `color_overrides`, then domain-specific defaults (`switch_on_color`/`switch_off_color`, `binary_sensor_*_color`, `scene_color`), then `attributes.rgb_color`, with `'#ffa500'` fallback for unknown.
+**Color resolution:** `_resolveEntityColor(id, isOn, attributes)` consults `color_overrides`, then domain-specific defaults (`switch_on_color`/`switch_off_color`, `binary_sensor_*_color`, `scene_color`), then `attributes.rgb_color`, and falls through to `_colorlessColor(id)`: white (`rgb(255, 255, 255)`, from `WHITE_RGB`) for a `light.*`, `'#ffa500'` for any other domain that can be on without a colour (fan, automation, humidifier, an old-style group), where it means "active" rather than a colour of light. Lights were orange too until v1.60.0. The same helper is the fallback in the light field's emitter loop (`_renderLightField`) and for the wall editor's light dots, when a colour does not parse, and the stylesheet's `var(--light-color, ...)` fallbacks (icon-only `.on::before`, the selected icon-only and minimal-ui rings) say `rgb(255, 255, 255)` to match. `_colorBarsHTML`'s hue-thumb seed `[255,165,0]` is deliberately left alone: it is where the hue thumb waits, not a light's colour. One look this leaves as it was: in the standard marker style the icon is always `.light-icon-mdi`'s `rgba(255,255,255,0.92)` whatever the marker's colour, so on a white marker -- every colourless light since v1.60.0, and every colour bulb set to white or a cool white, as before -- only its `drop-shadow` outlines the glyph (about 1:1 against the disc; it was 1.87:1 on the old orange). A dark glyph on pale markers (a luminance-gated class in `_renderLightsHTML` and `updateLights`) would fix it, but it changes the look of white and cool-white colour bulbs too, so it was left for the owner to decide. The icon-only and minimal-ui glyphs keep their dark stroke and are unaffected.
 
 **No UA tap highlight, card-wide (`:host { -webkit-tap-highlight-color: transparent }`).** Reported
 as a sharp dark square, exactly the marker's 35x35 box, behind the round selection ring for ~200 ms
@@ -417,7 +443,7 @@ from 2611 to 223 for the box and from 2443 to 149 for the lasso, with the same s
 commits; of those, one per marker plus one for the canvas are the measurement the band takes when it appears.
 
 The cost of not re-measuring: nothing a band does moves a marker, but a marker that moves while one is
-up -- a keyboard nudge, undo, redo or Rearrange mid-drag, the 200 ms `_smoothApplyPositions` slide of
+up -- a keyboard nudge, undo or redo mid-drag, the 200 ms `_smoothApplyPositions` slide of
 one of those still running when the band appears, or `custom_css` that moves a marker when its state
 changes -- is hit where it was when the band appeared. With no band live (no caller does that today)
 `_selectLightsWhere` measures for itself.
@@ -737,7 +763,8 @@ never `_wallList()`, which hands back the draft mid-edit -- onto a `ROOM_GRID` =
 plan's long side, as capsules of radius 0.75 cell, and labels the free cells 4-connected; anything
 touching the border is OUTSIDE. In PLAN percent, so a quarter turn changes nothing. Three repairs
 make a hand-traced plan behave, all measured on the reporter's own 59-wall plan against an
-independent Python analysis (`scratchpad/impl/model.test.js`, 46 checks, identical membership):
+independent Python analysis (a 46-check scratch comparison run while building it, never committed;
+identical membership):
 
 - **Near-miss bridges.** Wall ends within `EPS = 0.006 x long side` of another wall are joined, or a
   corner traced 3px short leaks a room into the next.
@@ -993,11 +1020,11 @@ rings, `+ Hotbox · 3`, selection unchanged until the lift), `holdAlreadySelecte
 (swapped shape, additive), `quickLassoReplaces`, `smallWiggleStillTaps` (9px is still a tap),
 `shiftToggles`, `multiTouchNothing`, `escapeCancels`, `cancelArmedCommits`, `touchTap`, `hover`,
 `selectAllThin`, `strayLightNoOutline`, `rotated` (90 deg), `disabled` (no layer, tap clears as
-before), `noAutoDoorways`, `editorSwitch` (deletes the key when off) and `yaml` -- plus one probe per adversarial-review finding: `secondFingerDuringBand`, `escapeThenMove`, `oneLightRoomKeepsOutlines`, `exemptRetapClears`, `exteriorWallLight` (all four walls, aspects 1/1.6/4.15), `noRoomTapFivePx`, `shiftAddPulse`, `detachMidPress` and `manyFlashStaysThin`. Run its suites with rAF shimmed to a 16ms timer when the pane is hidden. A probe that reads `#roomLayer` straight after a mount, with no interaction, has to let the post-paint warm-up finish: one frame plus a few timeouts, which `mount()`'s wait covers at 1x; in a hidden pane the frame is the ~1 Hz rAF, so shim it. `model`'s `ms` times a fresh cut on a fresh card; there is no page-wide cache to clear. Its `frame()` is a
+before), `noAutoDoorways` and `editorSwitch` (deletes the key when off); its `yaml` probe called `_generateYAML`, which v1.60.0 deleted, so it throws on v1.60.0 and later and should be dropped from the suite list -- plus one probe per adversarial-review finding: `secondFingerDuringBand`, `escapeThenMove`, `oneLightRoomKeepsOutlines`, `exemptRetapClears`, `exteriorWallLight` (all four walls, aspects 1/1.6/4.15), `noRoomTapFivePx`, `shiftAddPulse`, `detachMidPress` and `manyFlashStaysThin`. Run its suites with rAF shimmed to a 16ms timer when the pane is hidden. A probe that reads `#roomLayer` straight after a mount, with no interaction, has to let the post-paint warm-up finish: one frame plus a few timeouts, which `mount()`'s wait covers at 1x; in a hidden pane the frame is the ~1 Hz rAF, so shim it. `model`'s `ms` times a fresh cut on a fresh card; there is no page-wide cache to clear. Its `frame()` is a
 30ms timer, not rAF: with the pane hidden rAF runs at ~1Hz, which turned a double tap into two taps
 a second apart. And Escape must be dispatched on DOCUMENT, which is where the card listens.
 
-**Cancellation:** `_cancelActiveInteractions()` is the single sink for "abort everything." It releases capture, clears `_dragState`, all timers, magnifier state, color-wheel gesture, and commits any pending slider value. It's called from `_onPointerCancel`, `disconnectedCallback`-equivalent (via `_cancelActiveInteractions`), `visibilitychange` (when `document.hidden`), `window.blur`, and at the top of `_renderAll`. The hidden branch of `visibilitychange` also releases the field's scratch canvas (`_releaseFieldScratch`, §8f); the visible branch re-checks the icons and bumps `_fieldGen` before it asks for a draw, so that redraw is a full repaint (§8). Nothing is held while the page is hidden, so there is nothing for it to release.
+**Cancellation:** `_cancelActiveInteractions()` is the single sink for "abort everything." It releases capture, clears `_dragState` and all timers, drops a queued live colour apply, ends a grip drag (`_endGripDrag`, §7), and commits any pending bar value. It's called from `_onPointerCancel`, `disconnectedCallback`-equivalent (via `_cancelActiveInteractions`), `visibilitychange` (when `document.hidden`), `window.blur`, and at the top of `_renderAll`. The hidden branch of `visibilitychange` also releases the field's scratch canvas (`_releaseFieldScratch`, §8f); the visible branch re-checks the icons and bumps `_fieldGen` before it asks for a draw, so that redraw is a full repaint (§8). Nothing is held while the page is hidden, so there is nothing for it to release.
 
 ---
 
@@ -1009,6 +1036,14 @@ All `light.turn_on` calls are routed through `_getServiceTargets(controlled, cap
 - intersects with `supported_color_modes` for `'rgb'` / `'color_temp'` / `'brightness'`.
 
 The result is sent in a single batched call (`entity_id: [array]`) so platforms (Hue, Z2M, deCONZ) can sync the bulbs together. Promise rejections are logged via `console.warn` rather than swallowed silently.
+
+**A group selected with its own members reaches each light once** (v1.60.0). `_planGroupedDispatch(controlled, capability, effectName)` first runs `_dropGroupCoveredMembers(list, capability)`, which leaves out every light a SELECTED light group already commands. Members come from `_lightGroupMembers(id)`: an HA light group's `attributes.entity_id`, else the Z2M group's registry members (`_zigbeeGroups`), followed through nested groups to depth 3. Three rules keep it from dropping anything that needs its own call:
+
+- Only a group the call will actually command covers anything: `_getServiceTargets([group], capability)` must keep it, so a colour call that drops a white-only group still sends its members their own colour.
+- Only `light.*` groups. A `scene.*` carries `attributes.entity_id` too, but activating a scene takes no colour, so its lights keep their commands.
+- Two groups that each contain the other cover neither.
+
+Z2M groups the planner picks go out as one groupcast each, and their members are left out of `uncovered` as before. `_toggleSelection` dispatches `plan.uncovered` whether or not a group was picked, so a toggle does not reach a member twice, while its on/off DECISION still reads the full selection, members included (a partly-on group still turns on). Upstream's 7742da4 deduped by editing the selection instead, which also changed what scenes' lights were sent and what the power decision read, so it was not ported. `.harness/group-dispatch.test.js` pins all of it with synthetic ids.
 
 `_toggleEntity(entity)` handles tap-toggle: domain-aware (`scene.turn_on` for scenes, `switch.turn_on/off` for switches, etc.), and skips unavailable entities.
 
@@ -1113,6 +1148,19 @@ existing consumer (`_updateControlValues`'s sync, `_bindSliderGesture`'s commit,
 `_applyTemperaturePreset`) keeps working untouched. They still take the `disabled` property
 individually, but what the user sees is §7b: an unsupported bar is removed, not muted.
 
+**The temperature bar's range is `temperature_range` or `temperature_min` / `temperature_max`, and
+the editor's two rows show what the card uses** (v1.60.0). setConfig reads `temperature_range` as
+`[min, max]` or `{min, max}` and lets an explicit `temperature_min` / `temperature_max` win over it.
+The editor's `_temperatureBounds()` mirrors that inline code line for line (the card has no helper
+to call), and `editor-fields.test.js` checks the two agree. `cfgTempMin` / `cfgTempMax` ("Min
+Temperature (K)" / "Max Temperature (K)", placeholder "Auto") are filled from it, so a card
+configured with `temperature_range` no longer shows two empty rows. Their writer, `editTemp`, takes
+a cleared row (null) or 1000-10000 K: it writes both bounds as the two keys, deletes an empty one
+(Auto is an ABSENT key; v1.59.0 saved `temperature_min: null`), and deletes `temperature_range`,
+which the keys already win over and which would otherwise come back the moment a key was cleared,
+so clearing could never reach Auto. Any other value is a no-op, and both rows re-show the bounds
+the card uses (v1.59.0 saved null for it).
+
 ### 7b. The picker is shaped by what the selection can obey
 
 **A bar no controlled light can obey is REMOVED, and what survives decides the layout.** Driven from
@@ -1171,9 +1219,9 @@ capability combinations plus the empty selection), `everyBarWorks` (a real drag 
 bar in both layouts), `roundTrip`, `widths` (320/400/560/900, checking nothing overflows the panel)
 and `floating`.
 
-The numeric readouts (`brightnessValue` / `temperatureValue`) have no elements any more; every write to
-them is already element-guarded, so they are inert rather than broken and would light up again if the
-labels ever came back.
+The numeric readouts (`brightnessValue` / `temperatureValue`) had no elements since the bars
+replaced the sliders, and their element-guarded writes were deleted in v1.60.0. Bringing a readout
+back means adding both the element and its write.
 
 ## 7a. Switch-only selections
 
@@ -1211,7 +1259,9 @@ that grows into two when the group disagrees. The note line is therefore always 
 factual -- `2 on, 1 off` when mismatched, `3 selected` otherwise -- rather than appearing only on
 disagreement, which would undo it. Measured: panel 131px at all-on, all-off and mismatched, segment
 600x54, buttons 293x44 (44px because a wall-mounted tablet is the target and a fingertip is nearer
-40px across than the 24px minimum).
+40px across than the 24px minimum). Since v1.60.0 a presets row with no presets is hidden in this
+mode (§1), so a selection with no presets or script buttons loses that row's 12px gap: 119px instead
+of 131px, still the same in all three states.
 
 **`show_power_button` governs the small round toggle in the presets row and NOTHING else.** It was
 briefly read by `_renderSwitchOnly` too, on the reasoning that a user who hid the round button did not
@@ -1786,7 +1836,7 @@ It cannot swallow anything underneath: the grip is the panel's first child and t
 into is the panel's own.
 
 **Moving the lights is as much a reason to re-place as selecting them.** `_smoothApplyPositions` is
-the funnel every position mutation goes through -- arrow-key nudge, undo, redo, Rearrange -- and it
+the funnel the card's own position mutations go through -- arrow-key nudge, undo, redo -- and it
 ended with the comment "Controls may rely on selection state; keep as-is." That was true when the
 panel parked at a fixed end of the plan and only cared about WHICH lights were selected; once it
 started tracking their geometry, a position change became exactly as relevant as a selection change.
@@ -1820,12 +1870,14 @@ sliders already use. That is most of why the wheel's magnifier and long-press ov
 full-width bar needs no aiming aid, and `_openLargeColorWheel`, `_drawLargeColorWheel`, `_updateMagnifier`
 and friends went with it.
 
-`_colorBarsRGB()` reads the two values; `_syncColorBars()` pushes state back into appearance (the preview
-swatch, and the tint track's gradient, which starts at the currently chosen hue). `_updateControlValues`
+`_colorBarsRGB()` reads the two values; `_syncColorBars()` pushes state back into appearance (the
+brightness track that serves as the preview, and the tint track's gradient, which starts at the
+currently chosen hue). `_updateControlValues`
 syncs the bars FROM the lights unless `_activeSliderGesture === 'color'` -- a live apply round-trips
 through hass and returns as state, so writing it back mid-drag would make the thumb stutter against the
-finger. The preview swatch shows the light's ACTUAL colour rather than the bars' reconstruction, because a
-dim or warm-white light has a value the bars cannot express with V pinned to 100.
+finger. The preview (the brightness track) shows the light's ACTUAL colour rather than the bars'
+reconstruction, because a dim or warm-white light has a value the bars cannot express with V pinned
+to 100.
 
 **Picking a hue snaps saturation to full.** `_forceFullSaturationFromHue()` runs on the two paths a
 hue change can arrive by -- `_bindSliderGesture`'s move handler and the shared keyboard `input`
@@ -1900,9 +1952,14 @@ blue again `rgb(0,0,200)`; a hue drag still repaints the track live.
 `WHITE_RGB` is not a placeholder. Dimmed by the bar it is the grey of a white bulb at that level,
 which is exactly what the track is for. Colour-temperature lights do not reach it: HA derives
 `rgb_color` from the kelvin, so a warm white arrives as a real colour (measured `rgb(180,127,76)`)
-and takes the normal path. A `color_temp` light whose integration omits `rgb_color` goes white --
-honest, since there is no colour to show, and the card has no kelvin-to-RGB conversion (the
-temperature bar's ramp is a static CSS gradient, a visual affordance rather than a readout).
+and takes the normal path. A `color_temp` light whose integration omits `rgb_color` goes white.
+The card does not synthesise a colour from its kelvin, although it could: `_kelvinToRgb` (Tanner
+Helland, §2) exists, but only the live temperature presets' swatches use it, and the temperature
+bar's ramp is a static CSS gradient, a visual affordance rather than a readout. White is the honest
+answer for a light that reports no colour, and since v1.60.0 it is the same answer everywhere: the
+marker, its halo, the light field and the wall editor's dot all fall back to `_colorlessColor` (§3),
+so a plain dimmable bulb is white on the plan as well as on the bar. Until then the bar said white
+while the plan painted the same bulb orange.
 
 **A dimmed track is a black track, so the hairline had to adapt.** The inset was a fixed
 `rgba(0,0,0,0.18)` -- black on black once the colour is dimmed, measured 1.15:1 against the slot at
@@ -1992,14 +2049,14 @@ The field resolves them in `_getFieldEmitter`, against the rect it is drawing. P
 
 - The seeded direction is invisible on a disc but steers a LATER shape change: pick Cone after the seed and it points down the SCREEN, not down the plan as an unseeded YAML `shape: cone` would. The Direction field shows the number, so it is not hidden.
 - Seeding gives the card-level block emission keys, so from then on the emission keys in `glow_overrides` apply (overrides never set `params_set` themselves; see "What does it emit?" below), and an override `shape` with no `direction` of its own inherits the seeded one, so it too points down the screen.
-- A percent `light_field.radius` above 200% (YAML only: the editor's Reach is a px `type=number` field) seeds a width the glow normalizer caps at 400%, so that seed is smaller than the pool.
+- A percent `light_field.radius` above 200% seeds a width the glow normalizer caps at 400%, so that seed is smaller than the pool. Since v1.60.0 the editor's Reach takes a percent too, so this is reachable from the editor, not only from YAML.
 - "Only what you touched changes" holds for lights WITHOUT per-entity emission overrides. Any seed -- a card-level row or a per-entity one -- activates every override's emission keys at once, so a light whose override names a shape or an intensity changes with the first edit, whichever row it was (setting card Intensity to the 70% it already showed turns an override `{shape: cone, intensity: 0.3}` from the pool disc into that cone). That is the override rule ("What does it emit?" below) doing what it says.
 - The seeded `direction` is an authored key, so it turns with any later change of `plan_rotation`: seed at 270 (direction 90), rotate the plan back to 0, and a later directional shape points screen-left.
-- After any seed, Reach (`light_field.radius`) no longer changes anything: it is read only in the `params_set: false` branch. That was already true after any emission edit in v1.57.0; the seed makes the moment invisible, because it changes no pixel. Edit Width (and Length) in the Emission block instead. The editor does not flag it.
+- After any seed, Reach (`light_field.radius`) no longer changes anything: it is read only in the `params_set: false` branch. That was already true after any emission edit in v1.57.0; the seed makes the moment invisible, because it changes no pixel. Edit Width (and Length) in the Emission block instead. Since v1.60.0 the editor says so: `_syncReachRow()` disables Reach and shows `#cfgLfRadiusNote` whenever `_glowPoolEmission()` is null, i.e. once any emission key is authored. It runs from `_setDOMValues` and at the end of `_fireConfigChanged`, because the editor does not re-render after its own edits, so the row follows the first seed and comes back when the last emission key is cleared.
 
 `projection.test.js` pins it: E1-E6 (the pool's values, px and % reach, `params_set` exactly, seeded = pool), E1r / E1u (the turned-plan direction, none unturned), E7 (seeded = pool exactly at 90 / 180 / 270 for three reach / falloff cases), E7s (the seed writes all four keys) and E7w (every emission writer in the shipped editor seeds first; an unseeded falloff handler fails it). The rest drive the shipped `_attachEditorListeners` on a stub DOM: E10 (clearing Width, Length or a turned plan's Direction on a pool card emits nothing and puts the value back; E10d: clearing an authored key still deletes it), E11 / E11s / E11o / E11d (the seed writes `length`, still paints the pool exactly at 0 / 90 / 270, and a first Shape change to oval starts at the pool's footprint), E12 / E12s / E12c / E12a (a per-entity Intensity, Shape or Direction edit on a pool card takes effect and leaves the other light exactly the pool, on `light_field: true`, bare `glow` and a 270 plan; every per-entity emission write seeds; clearing one does not; an authored block is left alone) and E13 (the "Global" placeholders). Removing the clear guard, the length seed, one per-entity seed or the new placeholder each fails its rows; seeding on a per-entity clear fails E12c. `glow-switch.html#firstEditKeepsPool(rot)` drives the real controls on a plan with two walls and compares pixel hashes; it also checks the seeded `length` and clears every row that only shows the pool (nothing emitted, the value comes back). `glow-switch.html#overrideEditApplies` sets a light's own Intensity on a `light_field: true` pool card in the real editor: the Shape list's first entry reads "Global (round)", the card block is seeded, the field equals the same config written by hand and is dimmer than the pool, and clearing the value seeds nothing. Before this, a new card switched on and nudged once went from the pool to cones on every light, and v1.57.0 had the same trap on every `light_field: true` card.
 
-A pre-existing gap the pool display makes easier to see: Reach is an `<input type="number">`, so a percent `light_field.radius` (the `'19%'` default included) renders as an empty field while Width shows `38%`.
+**Reach is a text field** (since v1.60.0; `cfgLfRadius`, placeholder `19% or 190`). It was an `<input type="number">`, so a percent `light_field.radius` (the `'19%'` default included) rendered as an empty field while Width showed `38%`, and a percent could not be typed back. Its writer keeps `NN%` as a percentage (capped at 400% by `_normalizeGlowLength`, and written in the normalizer's own spelling: `.5%` is stored as `0.5%`), reads a plain number, optionally with `px`, as CSS px, deletes the key when the box is emptied, and stores nothing for anything else: a value the normalizer rejects (`0`, `-5`, `abc`) and any text around the digits (`19%abc`, `25%%`, `25.%`). It used to `parseFloat` everything that was not a clean percentage, so `19%abc` became 19 px. One decimal comma is a decimal point (`25,5%` is `25.5%`, `12,5` is 12.5 px), because the field is `inputmode="decimal"` and the decimal keypad offers a comma in comma locales, where `parseFloat` stopped at it and stored 25 px. Either way it then writes back what the card will actually use (`_normalizeLightField(...).radius`), so the box never reads blank while a pool is painted.
 
 Because they are one feature, the editor presents ONE "Light Projection" section: a single switch ("Project light onto the plan", writing `glow.enabled`), an Emission block (`#glowSettingsGroup`, `glow.*`) and a Diffusion block (`#lfSettingsGroup`, `light_field.*`). Both blocks show exactly when projection is on (`_glowProjectsEffective`), at render in `_setDOMValues` and again in the switch's change handler, because the editor does not rebuild itself after its own change. The header reads "Light Projection — on" on the same predicate, and the switch handler rewrites it too (it used to be computed at render only, so a flip left the header and the switch disagreeing until the next render; `glow-switch.html#showWallsReachable` reads the header after flipping on and off). **Show walls (`cfgLfShowWalls`) is NOT in either block**: it sits at the end of the section, always visible, because `show_walls: always` is the one `light_field` option that still does something on a card that projects nothing (`_fieldCanvasNeeded`'s walls-only canvas). It was in the Diffusion block, which follows the switch, so on a card with the switch off -- the one card where `always` is the only reason to have a canvas -- it could not be reached. `projection.test.js` E8 / E9 pin the placement on the rendered template and `glow-switch.html#showWallsReachable` drives it (visible with the switch off, on and off again; writes `show_walls`; leaves `glow.enabled` alone). The Appearance sublabel's "Light Projection › Show walls" still names where it is (its case now matches the row label). (Two `light_field` keys live outside it, under **Appearance** -- `wall_color` and `wall_width`; see §8e for why that is placement rather than an exception.) Two peer sections with two "Enable" switches had led users to turn on Glow and never discover that diffusion is what makes wall shadows and colour mixing exact.
 
@@ -2021,10 +2078,12 @@ both:
   `light_field: true` one-liner keeps diffusing every light. Gating naively on `glow.enabled` would
   have turned the README's headline install black, because `enabled: obj.enabled === true` collapses
   absent and false one statement into the normalizer. (This bullet used to add that an unconfigured
-  card is "exactly what `getStubConfig` produces". It emits neither `glow` nor `light_field`, so a
-  new card has never projected anything: in v1.57.0 it fell to the per-element renderer with glow
-  off, and now `_anyLightProjects` is false and it gets no field at all.) Since v1.58.0 this is one
-  helper, `_lightProjects`, below.
+  card is "exactly what `getStubConfig` produces". Up to v1.59.0 it emitted neither `glow` nor
+  `light_field`, so a new card projected nothing: in v1.57.0 it fell to the per-element renderer
+  with glow off, and in v1.58.0 and v1.59.0 `_anyLightProjects` was false and it got no field at
+  all. Since v1.60.0 the stub emits `light_field: { enabled: true }`, the one-liner this bullet
+  protects, so a new card diffuses every light.) Since v1.58.0 this is one helper,
+  `_lightProjects`, below.
 - **What does it emit?** `params_set` -- did the user author any emission parameter -- and never
   `enabled`. This is what makes the switch **emission-neutral by construction**: it can turn a light
   on or off, but it cannot change what that light emits. Verified: `glow: {enabled: true}` with no
@@ -2094,8 +2153,8 @@ PLACE must clear `this._projectsMemo`, the same contract as `_watched` in the he
 **A card that projects nothing pays nothing.** `_anyLightProjects` false means no
 `<canvas class="light-field">` at all (unless the walls need it, below), no blend tokens on
 `#canvas`, and a `.light-halo` on every icon-only and minimal-ui marker. That is every card without
-`light_field.enabled: true` on which no listed light projects -- a new card from `getStubConfig`, a
-card with no `glow.enabled: true` and no `enabled: true` override, and also `glow.enabled: true`
+`light_field.enabled: true` on which no listed light projects -- a new card from `getStubConfig`
+until v1.60.0, a card with no `glow.enabled: true` and no `enabled: true` override, and also `glow.enabled: true`
 with every light overridden off or an `enabled: true` override only for an entity not on the card.
 Before v1.58.0 such a card got no canvas either (the old getter was false) and its per-element path
 drew nothing, so it renders as it did.
@@ -2143,16 +2202,33 @@ the per-element renderer saw its walls; now it is how any card that projects not
 **There is no fallback renderer.** With no 2D canvas, or once `_fieldFailed` latches, the card has
 no projected light: markers only, with a `.light-halo` on every icon-only and minimal-ui marker,
 because the halo gate gives every marker one while no field is live. A throw inside
-`_renderLightField` is caught in `_requestLightFieldDraw`, which latches `_fieldFailed`, warns once
-and still calls `_renderAll` so the DOM matches: the canvas goes unless the walls need it, and the
-halos come back. Nothing draws on a walls-only canvas while the latch holds
-(`_requestLightFieldDraw` returns on `_fieldFailed` before anything else), so after a failure the
-walls are not drawn either, as before. A `getContext('2d')` that returns null inside the draw latches
-the same flag WITHOUT a re-render, as it always did, so that card keeps its canvas with the last
-frame it drew, and no halos, until something else re-renders it. Both gaps -- the blank walls and
-the frozen frame -- predate v1.58.0 and are left as they were. setConfig clears the latch. Until
-v1.57.0 the per-element renderer took over at that point; measured above, it was the heavier and the
-broken one, so markers-only is the honest fallback rather than a lesser one.
+`_renderLightField` is caught in `_requestLightFieldDraw`, which releases the kept scratch
+(`_releaseFieldScratch`, so no later repaint inherits a clip or a save the throw left on it),
+latches `_fieldFailed`, warns once and still calls `_renderAll` so the DOM matches: the canvas goes
+unless the walls need it (`_fieldCanvasNeeded`: wall edit mode, or `show_walls: always` with walls),
+and the halos come back.
+
+**The walls outlive a failed field** (v1.60.0). The walls-only canvas keeps being drawn while
+`_fieldFailed` holds: `_fieldActive` is false, so `_renderLightField` runs only its walls branch.
+Both `_requestLightFieldDraw` and `_renderLightField` stop only when `_wallsFailed` is set too, and
+that second latch is set only when a draw that was ALREADY walls-only throws: it warns
+`walls disabled after error:` and does not re-render, because the DOM already matches a failed
+field and re-rendering to retry a draw that throws is a loop. A card that projects no light at all
+(`_fieldActive` false, the canvas kept only for its walls) is treated the same way from its first
+throw: `wallsOnly` is `_fieldFailed || !_fieldActive`, and that branch sets BOTH latches, since the
+guards test both and the field latch was never set on such a card. Taking that first throw for a
+field failure warned `light field disabled` and re-rendered only to run the same throwing draw
+again. `_fieldActive` reads config alone (`_anyLightProjects`, `_canvas2dOk`), so nothing but a
+setConfig, which clears both latches, can make that card project. Up to v1.59.0 one latch stopped
+everything, so a failed field took walls that had nothing wrong with them down with it.
+
+**A null 2D context throws** (v1.60.0) `light field canvas has no 2D context` instead of latching
+in place, so it takes the one catch above, re-render included. Latching in place skipped the
+re-render and left that card with a blank field and no halos, until something else
+re-rendered it. setConfig clears both latches. Until v1.57.0 the per-element renderer took over on
+a failure; measured above, it was the heavier and the broken one, so markers-only is the honest
+fallback rather than a lesser one. `.harness/field-failure.test.js` pins the walls (W, and V for a
+card that projects nothing), the null context, the scratch release and the setConfig retry.
 
 **The editor was lying in four places, and that is why the config was never applied.**
 `#glowSettingsGroup` was a DEAD id: one reference, a hardcoded `display:flex`, nothing ever hid it.
@@ -2327,7 +2403,7 @@ radius-1 gradient), so on the old renderer a shape delivered roughly 1.6-2x the 
 
 **The light field.** One shared `<canvas class="light-field">` inside `#canvas`, between `.grid` and the `.light` markers, present while `_fieldCanvasNeeded`. `.light-halo` (the icon-only / minimal-ui colour carrier) is left off every marker the field paints, and off every marker of a `light_field.enabled: true` card while its field is live (the halo gate, above) — it is a second projected-light source, and left ungated it painted inside `.light`'s own stacking context (i.e. above the field canvas), double-glowing and escaping every wall. Each `.light` is its own stacking context, which is the structural reason the per-element glows (a `.light-glow` at `z-index:-1` inside it, until v1.58.0) could never merge — one surface fixes it. `_renderLightField()` draws every lit entity that `_lightProjects` with `globalCompositeOperation='lighter'`, so overlapping colours add.
 
-Shadows are exact: `_computeVisibilityPolygon` sweeps rays at every wall endpoint (±epsilon, which lets the polygon round a corner) and every footprint vertex, taking the nearest hit. It runs in a per-light **affine frame** — `screen = L + R(direction)·diag(sx,sy)·local` — in which every glow shape is a unit primitive (disc / trapezoid / rectangle / 72-gon), so one code path covers all eight shapes. Sound because visibility is affine-invariant. `_getFieldEmitter` builds that frame and deliberately mirrors the box the per-element renderer's `_updateGlow` gave each shape (size, direction, offsets, origin), so a glow config lands where it always did; only the gradient inside it ever differed (below). The gradient's radius is 1 local unit, the footprint's nominal edge, and it always was. The code used to scale the context around `createRadialGradient` to make it `SQRT2` (CSS `farthest-corner`), and `(50 + 40 sw)% x 70%` for `semicone`, but a canvas gradient is read through the transform in force when it is FILLED, not when it is created (the canvas spec says so, and Chrome agrees: a gradient created under `scale(2)` with r=10 has alpha 114 at 5px and 0 at 15px), so those radii never reached a pixel. `_fieldGradient` now creates radius 1 directly and paints the same pixels. Widening it would enlarge and brighten every glow on every existing card: a change of look, not a fix.
+Shadows are exact: `_computeVisibilityPolygon` sweeps rays at every wall endpoint (±epsilon, which lets the polygon round a corner) and every footprint vertex, taking the nearest hit. It runs in a per-light **affine frame** — `screen = L + R(direction)·diag(sx,sy)·local` — in which every glow shape is a unit primitive (disc / trapezoid / rectangle / 72-gon), so one code path covers all eight shapes. Sound because visibility is affine-invariant. `_getFieldEmitter` builds that frame and deliberately mirrors the box the per-element renderer's `_updateGlow` (removed in v1.58.0) gave each shape (size, direction, offsets, origin), so a glow config lands where it always did; only the gradient inside it ever differed (below). The gradient's radius is 1 local unit, the footprint's nominal edge, and it always was. The code used to scale the context around `createRadialGradient` to make it `SQRT2` (CSS `farthest-corner`), and `(50 + 40 sw)% x 70%` for `semicone`, but a canvas gradient is read through the transform in force when it is FILLED, not when it is created (the canvas spec says so, and Chrome agrees: a gradient created under `scale(2)` with r=10 has alpha 114 at 5px and 0 at 15px), so those radii never reached a pixel. `_fieldGradient` now creates radius 1 directly and paints the same pixels. Widening it would enlarge and brighten every glow on every existing card: a change of look, not a fix.
 
 Frame sizes are quantized to 4px buckets. Solved polygons live in the card's own store,
 `_fieldPolys` (least recently used goes first, 2048 entries). Its key is CONTENT, not a version:
@@ -2428,7 +2504,7 @@ local bounds and a `Path2D`, weakly keyed (`_fieldPolyMeta`). The per-fill trans
 `save/translate/rotate/scale`: one precomputed `setTransform` rounds the matrix differently, and it
 moved up to 306 pixels by up to 6 levels on a ~60-light plan.
 
-`light_field.render_scale` (opt-in, 0.25-1, default 1 = off, no editor row) paints the pools into a
+`light_field.render_scale` (opt-in, 0.25-1, default 1 = off; since v1.60.0 the editor's **Render scale** row under Diffusion, `cfgLfRenderScale`, offers Full (1) / 0.75 / 0.5 / 0.25 plus any other value the YAML holds, and Full deletes the key) paints the pools into a
 buffer at that fraction of the backing store and stretches it over the canvas; the walls are then
 stroked at full resolution (`_paintFieldScaled`). At 0.5 a whole draw costs about a quarter of a
 full-resolution one, so partial repaints do not apply at a reduced scale; the nothing-changed skip
@@ -2449,7 +2525,7 @@ Wall edits are identified by GEOMETRY, not by index. A delta carries `from` (the
 
 HA's edit-card dialog gives the preview a narrow column (~250px in a typical two-pane layout), which is unusable for tracing a plan, and that dialog's layout cannot be restyled from inside the card's shadow root. So arming wall mode also puts up `.wall-editor-overlay`, carrying the plan at up to 96vw with its real aspect ratio (`_wallEditorAspect`, from the measured image).
 
-It is a **`<dialog>` opened with `showModal()`**, NOT a `position: fixed` div. That distinction is load-bearing: HA's edit-card dialog animates with a `transform`, and a transformed (or `filter`ed, or `contain: paint`) ancestor becomes the containing block for fixed descendants — which pinned the overlay to the size of the little preview card, i.e. exactly the thing it exists to escape (measured 820x188 instead of the viewport). Top-layer elements ignore ancestor containing blocks, overflow and stacking entirely, and `showModal` additionally makes the preview behind inert so it cannot steal the gesture. The UA supplies `display:none` when closed, so only `.wall-editor-overlay[open]` carries the flex layout. Opening goes through `_openWallEditor()`, never a bare `showModal()` during render: `showModal` throws `InvalidStateError: The element is not in a Document` when the tree is detached, and `_renderAll` legitimately runs detached because HA sets config and hass on a preview card BEFORE appending it. So it retries when not connected (rAF **plus** a 120ms timeout, since a hidden document may never run the frame callback) and again from `connectedCallback`; failures warn with the build string instead of being swallowed, and it measures itself afterwards and warns if it ended up under 90% of the viewport width. `SpatialLightColorCard.BUILD` is printed in the console banner so a cached copy is identifiable.
+It is a **`<dialog>` opened with `showModal()`**, NOT a `position: fixed` div. That distinction is load-bearing: HA's edit-card dialog animates with a `transform`, and a transformed (or `filter`ed, or `contain: paint`) ancestor becomes the containing block for fixed descendants — which pinned the overlay to the size of the little preview card, i.e. exactly the thing it exists to escape (measured 820x188 instead of the viewport). Top-layer elements ignore ancestor containing blocks, overflow and stacking entirely, and `showModal` additionally makes the preview behind inert so it cannot steal the gesture. The UA supplies `display:none` when closed, so only `.wall-editor-overlay[open]` carries the flex layout. Opening goes through `_openWallEditor()`, never a bare `showModal()` during render: `showModal` throws `InvalidStateError: The element is not in a Document` when the tree is detached, and `_renderAll` legitimately runs detached because HA sets config and hass on a preview card BEFORE appending it. So it retries when not connected (rAF **plus** a 120ms timeout, since a hidden document may never run the frame callback) and again from `connectedCallback`; failures warn with the build string instead of being swallowed, and it measures itself afterwards. That check returns at once when the dialog is `:modal`, because nothing can box in the top layer. Only when it is not (showModal threw, or the engine has no `:modal`) does it warn, and then only if the dialog is short of the viewport in BOTH axes: under 90% of the width AND under 90% of the height. Up to v1.59.0 it tested the width alone, and since the dialog is `width: fit-content` under a 95vh cap, a height-limited plan gave a narrow dialog on any wide screen and the warning fired on every open at 1440x800 and 1920x1080 (v1.60.0, `.harness/wall-editor-warning.test.js`). `SpatialLightColorCard.BUILD` is printed in the console banner so a cached copy is identifiable.
 
 **Right-click deletes a wall (mouse only).** Handled in the POINTERDOWN handlers, not on `contextmenu`: only pointerdown carries both `pointerType` and `button`, so "mouse only" is a fact rather than a guess -- Android's long-press raises `contextmenu` with nothing to distinguish it from a real right-click, and binding there would delete a wall twice over since the hold timer already handles touch. It also fixed a live bug: the overlay stage's pointerdown listener had NO button guard, so a right-click was starting a draw. `_handleWallRightClick` repairs the selection index before removing, since indices shift down past the removal.
 
@@ -2645,6 +2721,17 @@ means "the card edited the plan's layout" and every field on it is optional, so 
 second channel would have been a second subscribe, a second teardown and a second
 thing the hello handshake has to survive. The card removes the entity and its
 position; the editor diffs the list and prunes.
+
+**A light's settings go with its LAST row, never with one of two** (v1.60.0). An id
+listed twice is two markers with one set of settings (pack writes them on the first
+occurrence, §0 rule 2). The Entities list's remove button used to prune on every
+removal, so taking out the duplicate row stripped the position and every override
+from the row that stayed. It now prunes only `if (!this._config.entities.includes(entity))`
+after the splice. The full-size editor already had the right shape: its
+positions-changed handler prunes the set difference (`gone`), and the card's
+`_removeLightFromPlan` drops every row of that id at once, so the prune there is
+correct. Any new removal path must prune the same way, on what is no longer listed.
+`.harness/entity-remove.test.js` pins both routes with synthetic ids.
 
 `SpatialLightColorCardEditor.ENTITY_KEYED_OVERRIDES` is the one list of every map
 keyed by entity id, and it exists because THREE things have to agree about what an
@@ -2950,7 +3037,7 @@ of 36000 two-decimal angles. An integer test angle hides this completely — the
 
 **Three leaks adversarial review found, all of the same shape: a site that reads one frame and writes the
 other.** `_smoothApplyPositions` wrote raw PLAN percentages into `style.left/top` — screen percentages
-everywhere else — so arrow-key nudge, undo, redo and Rearrange teleported every marker on a turned plan,
+everywhere else — so arrow-key nudge, undo and redo teleported every marker on a turned plan,
 and because `_onPointerDown` latches `style.left` as the drag origin, the very next grab committed the
 teleported value back to config. `_onWallPointerUp`'s tap-vs-draw threshold measured a PLAN-space draft
 wall against the raw SCREEN rect, so each axis got the other's extent: on a quarter-turned 3:1 plan it was
@@ -2958,9 +3045,11 @@ wall against the raw SCREEN rect, so each axis got the other's extent: on a quar
 (committing jitter as walls). The test for it asserts the property that matters — the threshold is
 ISOTROPIC on screen, 5px horizontal == 5px vertical — not an absolute pixel count. And `_viewAspectRatio`
 returns null when the shape comes from `canvas_height` alone, so the box never turned and coordinates
-sheared into it; `_applyRotatedBoxFallback` turns it from the WRAPPER's width (reading the canvas' own
-width would be circular — it is what we are about to change) and is guarded on `_viewAspectRatio()` being
-null, a guard whose first version was missing and squashed a configured 3:1 plan to 77x13.
+sheared into it. The fix of the day, `_applyRotatedBoxFallback`, turned it from the WRAPPER's width
+(reading the canvas' own width would be circular — it is what it was about to change), guarded on
+`_viewAspectRatio()` being null, a guard whose first version was missing and squashed a configured 3:1
+plan to 77x13. It is gone since v1.20.1, for the reason in the next two paragraphs; what is left is
+`_warnIfRotatedWithoutRatio`.
 
 **The turned box comes from the plan's own ratio, and nothing else.** Two sources supply it and both
 already swap: the plan image's intrinsic size (`_applyBackgroundAspect`, applied inline after the async
@@ -3019,13 +3108,14 @@ delete: a stored false is a value, not an absence. Until v1.58.0 that false sele
 renderer and the Renderer select wrote it; no control writes `enabled` now, and a hand-written
 `enabled: false` only means "do not force projection on" (`_lightProjects`).
 
-**The YAML gate had to widen.** It emitted the `light_field` block only when `enabled` was true,
-so a card that leaves projection to `glow.enabled` (then: a classic-renderer card) lost its wall
-colour from its own YAML -- and walls are drawn there too, both while placing them and under
-`show_walls: 'always'`. It now emits when any key differs from its default, with `enabled: true`
-written only when true: emitting it unconditionally would turn projection on for every light without
-an authored `enabled` the moment the user pasted their YAML back (before v1.58.0: switch a classic
-user to diffusion).
+**The YAML gate had to widen** (history: the export it describes, `_generateYAML`, was deleted in
+v1.60.0, §0). It emitted the `light_field` block only when `enabled` was true, so a card that left
+projection to `glow.enabled` (then: a classic-renderer card) lost its wall colour from its own YAML --
+and walls are drawn there too, both while placing them and under `show_walls: 'always'`. It was
+widened to emit when any key differed from its default, with `enabled: true` written only when true:
+emitting it unconditionally would have turned projection on for every light without an authored
+`enabled` the moment the user pasted their YAML back. The rule still applies to anything that writes
+`light_field` for the user: never write `enabled: false` or `enabled: true` the user did not author.
 
 The gold selection stroke and the white/blue endpoint handles stay hardcoded. They are editor
 chrome that says which wall is selected and where the grab points are; a user who set them to
@@ -3232,7 +3322,9 @@ The first partial repaint creates it (`_fieldScratchCanvas`), and it goes:
 - at teardown (`_releaseFieldBuffers`);
 - before the field's backing store changes size: `_sizeFieldCanvas` releases it BEFORE assigning the
   new width and height, so the old scratch and the new field never coexist (the editor's own canvas
-  does not touch it).
+  does not touch it);
+- when a draw throws (since v1.60.0): `_requestLightFieldDraw`'s catch calls `_releaseFieldScratch()`
+  first, because zeroing a canvas resets its context.
 
 `FIELD_SCRATCH_HIDDEN_MS` (2 s) stays as a guard only: `_armFieldScratchRelease` uses it if its check
 ever finds the page hidden. No partial repaint runs while the page is hidden (§8) and the hide drops
@@ -3249,11 +3341,12 @@ throw in the clip's set-up, or in a fill before that fill's own `save()`, cannot
 the clip behind for the next repaint's clear and wall strokes. The error still propagates. The one
 `restore()` does NOT cover a throw inside `_fillFieldPolygon` after its own `save()`
 (`_fieldGradient`, `_fieldPolyMeta`, the path): it pops the fill's save, and the region's clip stays
-on the scratch. That draw latches `_fieldFailed` (markers only, no projected light, until a `setConfig`
-clears it), and the clip goes with the scratch at its next release: the hide, teardown, 30 s idle,
-or the resize the recovering `setConfig`'s first draw makes, its new canvas starting at 300x150. It
-reaches a later partial repaint only if the field's backing store is exactly 300x150 and the
-`setConfig` comes within 30 s on a visible page (shown in node models; no such throw seen in use).
+on the scratch. That draw latches `_fieldFailed` (markers only, no projected light, walls still drawn
+where they need a canvas, until a `setConfig` clears it, §8). Up to v1.59.0 the clip then waited for
+the scratch's next ordinary release and could reach a later partial repaint if the field's backing
+store was exactly 300x150 and the recovering `setConfig` came within 30 s on a visible page (shown in
+node models; no such throw seen in use). Since v1.60.0 the catch releases the scratch, so the clip
+dies with the draw that left it.
 
 A card on a HIDDEN page is not held (below), so it keeps drawing, but never partially: every hidden
 draw that changes something repaints in full, exactly as v1.56.3 did (§8), so nothing allocates the
@@ -3357,7 +3450,8 @@ BOTH states, so it is symmetric rather than broken.
 
 `_rerenderLightsForDisplayMode` was also missing `minimal_ui` from its icon-mode test entirely, so it
 stripped `--light-color` off every minimal-ui light whenever the display mode was re-applied. Same
-omission, fixed alongside.
+omission, fixed alongside. (Nothing called that method, and v1.60.0 deleted it; a display-mode change
+goes through setConfig and `_renderAll`.)
 
 `--label-ground` is `var(--card-background-color, #141414)` in auto (the opaque sibling token glass themes leave alone) and a fixed hex in the dark/light palettes. Setting `theme.label_background` explicitly emits `--label-ground: transparent`, so a user who deliberately picks a translucent label still gets one.
 
@@ -3365,7 +3459,7 @@ omission, fixed alongside.
 
 `_normalizeBackgroundImage` gained `fit`, `rendering` and `auto_aspect`. Default `background-size` is now `contain` (was `cover`, which cropped every plan). With `auto_aspect` (default on) `_applyBackgroundAspect()` measures the image via a static `_imageSizeCache` shared across cards and sets `aspect-ratio` + `height:auto` **inline on `#canvas`** — not through `_renderAll`, so a late image load does not wipe the DOM and any in-flight gesture. It stands down only when the user sets `aspect_ratio` or `auto_aspect: false`. `canvas_height` deliberately does NOT veto it — `getStubConfig` used to stamp `canvas_height: 450` into every UI-added card, so treating it as a veto meant the fix never engaged for the commonest setup, and those users got letterbox bars from the new `contain` default instead of the old crop. `canvas_height` is now the fallback for "no image / probe failed / probe in flight", and `getStubConfig` no longer emits it.
 
-Two hardening notes on the sweep: the angular step is floored at `PI/256` and the emitter frame clamped to 20000px, because `glow.width` is only validated as finite-and-positive and a value like 1e17 drove `2*acos(1 - 0.75/rPx)` to underflow to exactly 0 — an endless loop that hung the browser. And `_parseColorToRGB` now returns null instead of `{r:NaN,...}` for a 6-character non-hex string, which used to reach `addColorStop` as `rgba(NaN,...)` and throw. `_fieldFailed` un-latches on `setConfig`, which re-renders, so a config change retries the field. (Until v1.58.0 that re-render was also what let the per-element glow the failed field had displaced resume; since then there is no other renderer, and a failed field shows markers only until the next setConfig, §8.)
+Two hardening notes on the sweep: the angular step is floored at `PI/256` and the emitter frame clamped to 20000px, because `glow.width` is only validated as finite-and-positive and a value like 1e17 drove `2*acos(1 - 0.75/rPx)` to underflow to exactly 0 — an endless loop that hung the browser. And `_parseColorToRGB` now returns null instead of `{r:NaN,...}` for a 6-character non-hex string, which used to reach `addColorStop` as `rgba(NaN,...)` and throw. `_fieldFailed` (and, since v1.60.0, `_wallsFailed`) un-latches on `setConfig`, which re-renders, so a config change retries the field. (Until v1.58.0 that re-render was also what let the per-element glow the failed field had displaced resume; since then there is no other renderer, and a failed field shows markers, plus walls where they need a canvas, until the next setConfig, §8.)
 
 ---
 
@@ -3400,7 +3494,6 @@ _renderAll()
   ├─ _getControlContext()
   ├─ shadowRoot.innerHTML = template
   ├─ Cache _els.*
-  ├─ Populate yamlOutput.textContent
   ├─ _attachEventListeners()
   ├─ _updateControlValues() (initial)
   ├─ updateLights()
@@ -3464,8 +3557,10 @@ mixing where they overlap -- that random mix is the closing shot. `demo.html`'s 
 real script also fades over 1 s per light; the model lands every colour in one update.) The model also
 gives the owner's two bathroom bulbs their real capability, ZHA brightness-only, so neither the group
 nor the shuffle can colour them -- the group took the kitchen ceiling instead of the bathroom, and
-the shuffle colours 47 of the 49 it receives. (The card paints an 'on' light with no colour in its
-`#ffa500` fallback, so the bathroom glows orange all take long -- that orange is not the shuffle's.)
+the shuffle colours 47 of the 49 it receives. (The card painted an 'on' light with no colour in its
+`#ffa500` fallback when that take was recorded, so the bathroom glows orange all take long -- that
+orange is not the shuffle's. Since v1.60.0 such a light is white (§3), so the committed demo shows
+an older look until it is re-recorded.)
 WHICH random draw: any draw is an outcome the button can produce, so `runScript` picks one
 deterministically by score -- of seeds 1..2000, the best over light pairs within 240 CSS px: -3 per pair
 under 25 deg apart, +1 per pair 60-150 deg apart (those mix into a vivid third colour). Take 25: seed

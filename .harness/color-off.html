@@ -114,18 +114,6 @@ window.resolver=async function(){
   };
 };
 
-// The display-mode re-render path writes --light-color too; does it agree?
-window.displayModePath=async function(){
-  await window.mount('minimal_ui','off');
-  const before=window.probe();
-  card._rerenderLightsForDisplayMode();
-  await tick(200);
-  const after=window.probe();
-  return {before:{var:before.lightVar, iconColor:before.iconColor, iconIsRed:before.iconIsRed},
-    after:{var:after.lightVar, iconColor:after.iconColor, iconIsRed:after.iconIsRed},
-    survived: before.lightVar===after.lightVar};
-};
-
 // No override at all -- the off state must keep its default look.
 window.noOverride=async function(){
   const out={};

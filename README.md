@@ -13,25 +13,41 @@
 This is a fork of [Mihonarium/hass-spatial-lights-card](https://github.com/Mihonarium/hass-spatial-lights-card),
 and all credit for the original card goes there.
 
-**This README only documents what the fork adds.** Everything else &mdash; the
-colour wheel, presets, effect presets, adaptive lighting, canvas elements, custom
-CSS, theming, and the whole base configuration &mdash;
-[is documented upstream](https://github.com/Mihonarium/hass-spatial-lights-card#readme)
-and works here exactly as it does there.
+**This README documents what the fork adds and what it changed.** The fork branched
+off upstream at
+[`cdff763`](https://github.com/Mihonarium/hass-spatial-lights-card/tree/cdff763), and
+for everything below that I did not touch &mdash; presets, effect presets, adaptive
+lighting, canvas elements, custom CSS, theming, and most of the base configuration
+&mdash; [upstream's README as it stood then](https://github.com/Mihonarium/hass-spatial-lights-card/blob/cdff763/README.md)
+is still the reference. I used to say all of that "works here exactly as it does
+there". It no longer does, and these are the places where the two cards part ways:
 
-**One exception: the glow.** Upstream's *Glow Effects* section describes the
-original renderer, which draws each light as its own element. This fork no longer
-has that renderer (since v1.58.0). Every projected light is drawn by the
-[light field](#light-diffusion-light_field), your `glow` keys still say what each
-light emits, and `glow.blur` and `glow.edge_softness` are accepted but do nothing.
-If you are coming from the original card, read
-[Coming from the original card's glow](#coming-from-the-original-cards-glow).
+- **The colour wheel is gone.** Four [colour bars](#colour-bars) replace the wheel
+  and the brightness and temperature sliders, so upstream's *Color Wheel* and
+  *Brightness & Temperature Sliders* sections do not describe this card.
+- **The glow has one renderer: the light field.** Upstream's *Glow Effects* section
+  describes the original renderer, which draws each light as its own element. This
+  fork no longer has that renderer (since v1.58.0). Every projected light is drawn by
+  the [light field](#light-diffusion-light_field), your `glow` keys still say what
+  each light emits, and `glow.blur` and `glow.edge_softness` are accepted but do
+  nothing. If you are coming from the original card, read
+  [Coming from the original card's glow](#coming-from-the-original-cards-glow).
+- **Per-light settings can live under the light.** The per-light maps (`positions`,
+  `size_overrides` and the rest) still work here, but a light's settings can also sit
+  under the light itself in `entities:`, and this fork's visual editor saves them that
+  way. The upstream card cannot read that form, so keep a copy of your YAML if you
+  might go back. See [Per-light settings, in one place](#per-light-settings-in-one-place).
+- **A light with no colour of its own is white** (since v1.60.0), on its marker and in
+  the light it throws. Upstream paints it orange (`#ffa500`).
+- **Plans are fitted, not cropped:** `background_image` defaults to `fit: contain`
+  where upstream used `cover` &mdash; see [Uncropped plans](#uncropped-plans). And the
+  snap grid is drawn only while you edit the card, not over the plan on your
+  dashboard.
 
-**And one addition: per-light settings.** The per-light maps (`positions`,
-`size_overrides` and the rest) still work here, but a light's settings can also sit
-under the light itself in `entities:`, and this fork's visual editor saves them that
-way. The upstream card cannot read that form, so keep a copy of your YAML if you might
-go back. See [Per-light settings, in one place](#per-light-settings-in-one-place).
+Upstream has kept going since `cdff763`: 38 more commits, which add `undo` /
+`undo_external`, `light_single_tap`, `highlight_group_members`, `group_diamond` and
+`mobile_controls_layout`. **None of those six options are in this fork**, which is why
+I point at upstream's README from before them rather than at its current one.
 
 I have 130-odd Zigbee devices and a good chunk of them are lights. The original
 card solved the hard half of the problem: it put them on a floor plan, so you
@@ -104,7 +120,10 @@ repository. Accept it, then install the card.
 
 #### 3: Reload your browser when prompted
 
-Voila! The card now shows up in your card picker.
+Voila! The card now shows up in your card picker. A card added from the picker starts
+with up to three of your lights on it and light projection on
+(`light_field: {enabled: true}`), so you see the light field straight away. Switch
+**Project light onto the plan** off in the editor if you would rather not.
 
 > **Already running the upstream card?** Remove it in HACS first. Both
 > repositories are named `hass-spatial-lights-card`, so HACS installs them to the
@@ -159,7 +178,10 @@ light_field: true      # shorthand for {enabled: true}
 ```
 
 That single line is enough. Every light diffuses its own colour across the plan,
-and any walls you have configured block it.
+and any walls you have configured block it. A light with no colour of its own &mdash; a
+plain dimmable bulb, an on/off one, or one whose integration reports no
+`rgb_color` &mdash; throws white light and gets a white marker (it was orange before
+v1.60.0). A colour you set for it under `color` still wins.
 
 #### Which lights project
 
@@ -188,7 +210,7 @@ light_field:
   enabled: true
   over_plan: normal    # how the layer blends with the plan
   exposure: 1.0        # global brightness of the diffusion
-  radius: 190          # reach for lights with no emission settings of their own
+  radius: '25%'        # reach for lights with no emission settings of their own
   samples: 5           # soft shadows: 1 = hard edges, 3/5/9 = penumbra
   source_radius: 8     # emitter size, only used when samples > 1
   ambient: 0.15        # a wide, faint second wash
@@ -208,7 +230,7 @@ light_field:
 | `ambient_reach` | `2.5` | Reach multiplier for that pass |
 | `quality` | `auto` | `auto`, `low`, `medium`, `high` &mdash; backing-store resolution |
 | `max_pixels` | `2600000` | Backing-store budget in device pixels |
-| `render_scale` | `1` | Opt-in, `0.25`&ndash;`1`. Paints the light at that fraction of the backing store's resolution and stretches it over the plan; walls stay sharp. `1` = off |
+| `render_scale` | `1` | Opt-in, `0.25`&ndash;`1`. Paints the light at that fraction of the backing store's resolution and stretches it over the plan; walls stay sharp. `1` = off. In the editor: **Render scale** under Diffusion |
 | `show_walls` | `auto` | `auto` (only while drawing), `always` (also on the live dashboard), `never` |
 | `wall_color` / `wall_width` | grey / `2` | Appearance of the drawn wall outline &mdash; see [Wall colour](#wall-colour) |
 
@@ -233,7 +255,9 @@ and the `shape`, sizes and `intensity` in a light's own `glow` settings are not 
 either (a per-light `color` there still is). Give the card-level block any emission key and the
 overrides' shapes, sizes and intensity start to count. In the editor you do not have
 to think about it: changing a light's own Shape, Direction or Intensity writes the
-pool into the card-level block first, so the change shows up straight away.
+pool into the card-level block first, so the change shows up straight away. Clearing
+those rows again tidies up after itself: since v1.60.0 a light whose own glow settings
+end up empty loses the `glow: {}` it used to be left with.
 
 That jump from pool to cone is easy to trip over in the editor: switch projection
 on, nudge Intensity once, and every light used to shrink to a little cone. So the
@@ -252,7 +276,14 @@ to taste after that.
 
 Once that has happened, **Reach** under Diffusion no longer resizes anything: it
 only sizes lights that have no emission settings, and now they all do. Change Width
-(and Length) in the *Emission* block instead.
+(and Length) in the *Emission* block instead. The editor says so: from that moment
+Reach is greyed out, with a note underneath explaining why.
+
+**Reach** takes a percentage of the canvas (`19%`, the default) or a plain number for
+CSS px (`190`), exactly like `light_field.radius` in YAML, and keeps whichever you
+typed. A decimal comma works too (`25,5%`). Empty it to go back to the default. A
+value the card could not use (`0`, `-5`, `abc`, `19%abc`) is not saved, and the box
+shows the reach the card is actually using.
 
 **`glow.blur` and `glow.edge_softness` do nothing** (since v1.58.0). They only ever
 worked on the original renderer, where they faked soft edges on a hard-edged
@@ -270,17 +301,21 @@ cached. They are keyed on geometry only, so colour and brightness changes never
 re-solve. A change to one light repaints only the part of the plan it lights.
 
 **If the canvas is not there.** With no 2D canvas in the browser, or after the
-field fails to draw, the card shows its markers with no projected light and no
-drawn walls rather than breaking (in `icon_only_mode` and `minimal_ui` the markers
-get their coloured halos). There is no second renderer to take over any more. A
+field fails to draw, the card shows its markers with no projected light rather than
+breaking (in `icon_only_mode` and `minimal_ui` the markers get their coloured halos).
+There is no second renderer to take over any more. Since v1.60.0 the walls survive a
+failed field: with `show_walls: always`, or while you are drawing them, they keep
+being drawn, and only an error in drawing the walls themselves turns them off too. A
 failure is retried the next time the card's config changes.
 
 **On a slow tablet.** A wall tablet is usually the slowest screen in the house,
 and the light field is the heaviest thing this card draws. If yours struggles, try
-`render_scale: 0.5`. It paints the light pools at half resolution and stretches
+`render_scale: 0.5`, or pick `0.5` in **Render scale** under Diffusion in the editor.
+It paints the light pools at half resolution and stretches
 them over the plan &mdash; about a quarter of the fill work &mdash; while the walls
 stay sharp. The price is softer shadow edges, most visible where a door gap throws
-a hard shadow, which is why I left it off unless you ask for it. `quality: low` is
+a hard shadow, which is why I left it off unless you ask for it. Choosing
+**Full (1)** again removes the key. `quality: low` is
 the other lever: it drops the whole canvas, walls included, to one device pixel
 per CSS pixel.
 
@@ -557,6 +592,12 @@ position and every per-entity override with it, exactly as the list's own remove
 button does &mdash; one answer to the question, so the two routes cannot leave
 different leftovers in your YAML.
 
+**A light listed twice keeps its settings until its last row goes.** A card can list
+the same light two times, by accident or not, and each row is a marker. Removing one
+of those rows from the editor's entity list used to take the light's position and
+overrides with it, leaving the other row with nothing. Since v1.60.0 the settings
+stay with the row that is left, and go only when you remove that one too.
+
 Both land on the ordinary undo stack, so `Ctrl`/`&#8984;` + `Z` puts a light back
 *with* its overrides. And **Cancel** still means what it says: the entity list is
 part of what gets put back.
@@ -618,7 +659,16 @@ and temperature stacked to its right.
 3. **Saturation** &mdash; pure hue on the left, white on the right. It sits directly
    under the colour bar because it modifies what that bar picked, and it stays
    where you put it until you pick a new colour.
-4. **Temperature** &mdash; warm on the left, cool on the right.
+4. **Temperature** &mdash; warm on the left, cool on the right. Its range follows your
+   lights unless you pin it with upstream's `temperature_min` / `temperature_max`
+   (Kelvin) or `temperature_range` (`[2200, 6500]` or `{min: 2200, max: 6500}`); an
+   explicit `temperature_min` or `temperature_max` wins over the matching end of the
+   range. Since v1.60.0 the editor's **Min Temperature (K)** and **Max Temperature
+   (K)** rows show the range the card is using, `temperature_range` included, instead
+   of two empty boxes. Editing one writes the range as `temperature_min` /
+   `temperature_max` (an end left on *Auto* stays out) and drops `temperature_range`.
+   Emptying one removes its key (back to *Auto*) instead of saving `null`. A value
+   outside 1000-10000 K is ignored, and the boxes show the range in use again.
 
 Brightness is upright because it is the one bar that is not a colour choice: the
 other three pick *what* the light emits, brightness picks *how much*.
@@ -629,11 +679,19 @@ other three pick *what* the light emits, brightness picks *how much*.
 - **Arrow keys** step whichever bar has focus.
 - **Height** is yours: `color_bar_height` (px, default 34), or the **Control Bar
   Height** slider in the editor's **Display** section.
-- On mobile, starting a vertical scroll on a bar releases it so the page can
-  scroll, rather than the bar swallowing your gesture.
+- A swipe that sets off *across* a bar (up and down on a flat bar, sideways on the
+  brightness bar) puts the value back and sends nothing, so brushing a bar on the way
+  past does not change your lights. The page does not scroll from a bar, though:
+  start the scroll outside the bars.
 
 There is no magnifier or full-screen picker any more either &mdash; a bar running the
 full width of the controls has nothing left to aim at.
+
+**Under the bars** sits one row: the power button, then your presets. On a phone it
+is centred and uses the full width of the panel. Until v1.60.0 it was still squeezed
+140px narrower to make room for the wheel that is no longer there, so the presets
+wrapped into a thin column and made the panel taller than it needed to be. A row with
+nothing in it (no power button, no presets) now takes no space at all.
 
 ### Only the controls a light actually has
 
@@ -651,7 +709,8 @@ shows the bars your selection can actually obey, and nothing else.
 The **brightness bar previews what the light emits**: its colour, at its current
 level. A bulb with no colour of its own previews as white, so a plain dimmable
 light reads as grey at half brightness rather than borrowing the colour of
-whatever you had selected before it.
+whatever you had selected before it. Since v1.60.0 its marker and the light it
+throws on the plan are white too, so the bar and the plan finally agree.
 
 **With fewer than three bars, they all lie flat.** The upright brightness bar only
 exists to stand alongside a column of three; with one or two there is no column to
@@ -1199,15 +1258,18 @@ in either form, is saved exactly as you typed it.
 > **Reload every device first.** The dashboard's config is shared, but each browser
 > keeps its own copy of the card. Before that first save, reload every device that
 > shows this dashboard, wall tablets included, and check that the browser console says
-> `v1.59.0 (fork-maxi1134)`. A device still running the old file loses the grouped
-> lights until it reloads.
+> `v1.59.0 (fork-maxi1134)` or later. A device still running v1.58.0 or older loses the
+> grouped lights until it reloads.
 
 ---
 
 ## Options this fork adds
 
-Everything else is upstream's and
-[documented there](https://github.com/Mihonarium/hass-spatial-lights-card#readme).
+Everything else is upstream's and documented in
+[its README as of `cdff763`](https://github.com/Mihonarium/hass-spatial-lights-card/blob/cdff763/README.md),
+where this fork branched off, apart from the differences listed at the top of this
+page. Options upstream added after that point (`undo`, `light_single_tap` and the
+rest) are not in this fork.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
@@ -1234,14 +1296,17 @@ And these extend or change options the original card already had:
 | `glow_walls` | the `points` polyline form, and `entity` / `blocks_when` for [doors](#doors--walls-that-open) |
 | `entities` | an entry can also be `{entity: ..., ...}` carrying that light's own settings, instead of eleven top-level maps &mdash; see [Per-light settings](#per-light-settings-in-one-place) |
 | a light's own `glow` (`glow_overrides`) | **Disable glow** as a per-light opt-out &mdash; see [that section](#disable-glow-per-light) |
+| colour of a light with none of its own | white, on the marker and in its light, where upstream uses orange `#ffa500` (since v1.60.0). Fans, automations, humidifiers and old-style groups that are on keep the orange; switches, binary sensors and scenes keep their own `*_color` options |
+| a light group selected with its own members | each light is commanded once: the members the selected group already reaches are left out of the call (since v1.60.0). Works for Home Assistant light groups and Zigbee2MQTT groups; a group that cannot take the change (a white-only group under a colour) does not stand in for its members, and a scene never does |
 
 ---
 
 ## Troubleshooting
 
 Problems with the base card belong
-[upstream](https://github.com/Mihonarium/hass-spatial-lights-card/issues/new).
-These two are about things this fork added.
+[upstream](https://github.com/Mihonarium/hass-spatial-lights-card/issues/new), once
+you have checked they happen there too: the two cards have drifted apart (see the top
+of this page). These two are about things this fork added.
 
 ### Labels hard to read over the light?
 
@@ -1298,9 +1363,10 @@ Fewer grid columns means less upscaling needed.
 
 ### Which build am I running?
 
-The card prints its version to the browser console on load, e.g.
-`v1.48.0 (fork-maxi1134)`. If something looks like it did before an update, check
-that first &mdash; browsers are stubborn about cached JavaScript.
+The card prints its version to the browser console on load, as
+`vX.Y.Z (fork-maxi1134)`, the number of the release you installed. If something looks
+like it did before an update, check that first &mdash; browsers are stubborn about
+cached JavaScript.
 
 ### Something else?
 

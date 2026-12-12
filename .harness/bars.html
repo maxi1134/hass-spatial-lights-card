@@ -190,8 +190,7 @@ window.heightProbe=async function(){
     const hue=r.getElementById('hueSlider');
     const rect=hue.getBoundingClientRect();
     out.push({asked:h, normalized:el._config.color_bar_height,
-              renderedH:Math.round(rect.height),
-              yaml: el._generateYAML().split('\n').filter(l=>l.startsWith('color_bar_height'))[0]||'(omitted)'});
+              renderedH:Math.round(rect.height)});
   }
   return out;
 };

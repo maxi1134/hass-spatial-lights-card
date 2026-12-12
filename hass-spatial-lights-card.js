@@ -16,7 +16,7 @@ class SpatialLightColorCard extends HTMLElement {
    * console on load, because "is the browser serving a cached copy?" is
    * otherwise unanswerable and wastes a debugging round trip every time.
    */
-  static BUILD = 'v1.59.0 (fork-maxi1134)';
+  static BUILD = 'v1.60.0 (fork-maxi1134)';
   // Accepted values for background_image.rendering (CSS image-rendering).
   static IMAGE_RENDERING_MODES = ['auto', 'smooth', 'high-quality', 'crisp-edges', 'pixelated'];
 
@@ -1003,9 +1003,6 @@ class SpatialLightColorCard extends HTMLElement {
     this._selectionSwapped = false;     // is THIS drag using the other shape?
     this._selectionTouchClaim = null;
 
-    /** UI state */
-    this._yamlModalOpen = false;
-
     /** History (positions undo/redo) */
     this._history = [];
     this._historyIndex = -1;
@@ -1013,7 +1010,6 @@ class SpatialLightColorCard extends HTMLElement {
     /** Pending user inputs (debounced applies) */
     this._pendingBrightness = null;
     this._pendingTemperature = null;
-    this._pendingColor = null;
 
     /**
      * Set to 'brightness' or 'temperature' while the user is mid-drag on a
@@ -1056,18 +1052,16 @@ class SpatialLightColorCard extends HTMLElement {
     this._glowResizeLast = 0;
 
     /**
-     * Live color application throttle. Mouse drags on the mini wheel used to
-     * fire a service call per pointermove (60-144/sec) — far past what Hue or
-     * Zigbee can absorb. Live applies now go through a leading+trailing
-     * throttle; the release commit stays immediate and unthrottled.
+     * Live color application throttle. A drag along the hue or tint bar
+     * would otherwise fire a service call per pointermove (60-144/sec) — far
+     * past what Hue or Zigbee can absorb. Live applies go through a
+     * leading+trailing throttle; the release commit stays immediate and
+     * unthrottled.
      */
     this._liveWheelTimer = null;
     this._liveWheelPendingRgb = null;
     /** Trailing debounce for keyboard-driven slider change commits */
     this._sliderCommitTimers = { brightness: null, temperature: null };
-
-    /** Large color wheel (long-press) */
-    this._largeWheelGesture = null;
 
     /** Cached DOM refs (stable after first render) */
     this._els = {
@@ -1075,16 +1069,11 @@ class SpatialLightColorCard extends HTMLElement {
       controlsFloating: null,
       controlsBelow: null,
       powerToggle: null,
-      switchOnly: null,
       switchOnlyOff: null,
       switchOnlyOn: null,
       switchOnlyNote: null,
       brightnessSlider: null,
-      brightnessValue: null,
       temperatureSlider: null,
-      temperatureValue: null,
-      yamlModal: null,
-      yamlOutput: null,
       announcer: null,
     };
     this._announceTimer = null;
@@ -1151,7 +1140,7 @@ class SpatialLightColorCard extends HTMLElement {
      * Zigbee groupcast — all bulbs respond simultaneously, which a flat
      * `entity_id: [array]` cannot achieve no matter how it's batched.
      */
-    this._zigbeeGroups = null;            // Map<sortedMemberKey, groupEntityId>
+    this._zigbeeGroups = null;            // Map<groupEntityId, Set<memberId>>
     this._zigbeeGroupsLoading = false;
     this._zigbeeGroupsLoaded = false;
     this._zigbeeGroupsUnsub = null;       // entity_registry_updated unsubscribe
@@ -1437,7 +1426,6 @@ class SpatialLightColorCard extends HTMLElement {
       // Used when there is no plan image to take a ratio from, when the image
       // fails to load, and as the CSS fallback while the probe is in flight.
       canvas_height: config.canvas_height ?? 450,
-      canvas_height_explicit: config.canvas_height != null,
       // Optional "W:H" (or "W/H", "1200x800", number). When set, the canvas
       // derives its height from its rendered width so percentage positions
       // keep pointing at the same spot of a floor plan at every card width.
@@ -1589,10 +1577,12 @@ class SpatialLightColorCard extends HTMLElement {
     // editor calls setConfig on every keystroke, and re-solving every polygon
     // because the user typed in the title field is pure waste.
     this._wallGeomVersion = this._hashWalls(this._config.glow_walls);
-    // Clear the failure latch: the new config may be exactly the fix, and a
-    // permanently disabled renderer that only a page reload can revive is a
-    // worse outcome than retrying once per config change.
+    // Clear the failure latches (the field's, and the walls' own): the new
+    // config may be exactly the fix, and a permanently disabled renderer that
+    // only a page reload can revive is a worse outcome than retrying once per
+    // config change.
     this._fieldFailed = false;
+    this._wallsFailed = false;
     // A cached load FAILURE is dropped on every config change so a transient
     // 404 or an expired signed URL does not disable auto-aspect for the rest
     // of the session (successes stay cached — the image is immutable).
@@ -1710,8 +1700,6 @@ class SpatialLightColorCard extends HTMLElement {
    * four times would not return the config it started from. Rounded, four 90s
    * and two 180s are EXACTLY the identity (verified over 90601 point pairs).
    */
-  static ROTATIONS = [0, 90, 180, 270];
-
   static normalizeRotation(value) {
     const n = Number(value);
     if (!Number.isFinite(n)) return 0;
@@ -3865,10 +3853,10 @@ class SpatialLightColorCard extends HTMLElement {
           this._hass.callService(d, svc, { entity_id: groupId })
             .catch(err => console.warn(`[spatial-light-card] ${d}.${svc} (group) failed:`, err));
         }
-        if (plan.groups.length > 0) {
-          entityId = plan.uncovered.filter(id => id.startsWith('light.'));
-          if (entityId.length === 0) continue;
-        }
+        // Always the plan's leftovers, picked groups or not: a selected
+        // light group's members are already left out of them.
+        entityId = plan.uncovered.filter(id => id.startsWith('light.'));
+        if (entityId.length === 0) continue;
       }
       this._hass.callService(d, svc, { entity_id: entityId })
         .catch(err => console.warn(`[spatial-light-card] ${d}.${svc} bulk failed:`, err));
@@ -3955,7 +3943,7 @@ class SpatialLightColorCard extends HTMLElement {
     }
   }
 
-  /** ---------- Auto-layout / rearrange ---------- */
+  /** ---------- Auto-layout ---------- */
   _initializePositions() {
     const unpos = this._config.entities.filter(e => !this._config.positions[e]);
     if (unpos.length === 0) return;
@@ -3974,34 +3962,6 @@ class SpatialLightColorCard extends HTMLElement {
     });
   }
 
-  _rearrangeAllLights() {
-    // Cancel any active interactions first
-    this._cancelActiveInteractions();
-
-    const entities = this._config.entities;
-    const cols = Math.ceil(Math.sqrt(entities.length * 1.5));
-    const rows = Math.ceil(entities.length / cols);
-    const spacing = 100 / (cols + 1);
-
-    const previousPositions = this._clonePositions();
-    const newPositions = {};
-    entities.forEach((entity, idx) => {
-      const col = idx % cols;
-      const row = Math.floor(idx / cols);
-      const pos = {
-        x: spacing * (col + 1),
-        y: (100 / (rows + 1)) * (row + 1),
-      };
-      newPositions[entity] = pos;
-    });
-
-    this._config.positions = newPositions;
-    this._saveHistory(previousPositions);
-    this._saveHistory(newPositions);
-    this._smoothApplyPositions();
-    this.updateLights();
-  }
-
   _smoothApplyPositions() {
     // Smoothly transition existing DOM nodes instead of full re-render
     const lights = this.shadowRoot.querySelectorAll('.light');
@@ -4013,7 +3973,7 @@ class SpatialLightColorCard extends HTMLElement {
         // them through _toScreenPct and _onPointerUp reads them back through
         // _toPlanPct -- so a plan coordinate must be mapped here too. Writing
         // the raw value teleported every marker on a turned plan (arrow-key
-        // nudge, undo, redo, Rearrange), and because the next pointerdown
+        // nudge, undo, redo), and because the next pointerdown
         // latches style.left as its start, the wrong value was then committed
         // back to config.
         const spos = this._toScreenPct(pos.x, pos.y);
@@ -4029,7 +3989,7 @@ class SpatialLightColorCard extends HTMLElement {
     // The panel tracks the selection's GEOMETRY, so moving a selected light is
     // exactly as much a reason to re-place it as selecting a different one.
     // This is the funnel every position mutation goes through -- the arrow-key
-    // nudge, undo, redo, Rearrange -- and none of them reached placement, so
+    // nudge, undo and redo -- and none of them reached placement, so
     // the markers slid to their new places and the panel stayed behind until
     // some unrelated state change happened to run updateLights.
     // Rooms first: the panel clears the selected room, and an undo or a nudge
@@ -4218,8 +4178,61 @@ class SpatialLightColorCard extends HTMLElement {
     });
   }
 
+  /**
+   * The members of a light GROUP, transitively: an HA light group's
+   * `entity_id` attribute, else the Z2M group's registry members
+   * (`_zigbeeGroups`). Empty for a plain light, and for anything that is not
+   * `light.*` -- a scene also carries `attributes.entity_id`, but activating it
+   * does not take a colour, so its lights must keep their own commands.
+   */
+  _lightGroupMembers(id) {
+    const out = new Set();
+    const walk = (gid, depth) => {
+      if (depth > 3) return;
+      const attr = this._hass?.states?.[gid]?.attributes?.entity_id;
+      const z2m = this._zigbeeGroups && this._zigbeeGroups.get(gid);
+      const direct = Array.isArray(attr) ? attr : (z2m ? [...z2m] : []);
+      for (const m of direct) {
+        if (typeof m !== 'string' || m === id || out.has(m)) continue;
+        out.add(m);
+        if (m.startsWith('light.')) walk(m, depth + 1);
+      }
+    };
+    if (typeof id === 'string' && id.startsWith('light.')) walk(id, 0);
+    return out;
+  }
+
+  /**
+   * `list` without the lights a selected light group in it already commands,
+   * so a group picked together with its members reaches each light once.
+   *
+   * Only a group this call will actually command can cover anything: one
+   * `_getServiceTargets` keeps for `capability` (a colour call drops a group
+   * whose modes have no colour, and its members must then get their own).
+   * Two groups that each contain the other cover neither, so neither is lost.
+   * Dispatch only: the power and state decisions read the full selection.
+   */
+  _dropGroupCoveredMembers(list, capability) {
+    const groups = [];
+    for (const id of list) {
+      if (typeof id !== 'string' || !id.startsWith('light.')) continue;
+      const members = this._lightGroupMembers(id);
+      if (members.size === 0) continue;
+      if (this._getServiceTargets([id], capability).length === 0) continue;
+      groups.push({ id, members });
+    }
+    if (groups.length === 0) return list;
+    const own = new Map(groups.map((g) => [g.id, g.members]));
+    return list.filter((id) => {
+      if (typeof id !== 'string' || !id.startsWith('light.')) return true;
+      return !groups.some((g) => g.id !== id && g.members.has(id)
+        && !(own.has(id) && own.get(id).has(g.id)));
+    });
+  }
+
   _planGroupedDispatch(controlled, capability, effectName) {
-    const inputList = Array.isArray(controlled) ? controlled : [];
+    const inputList = this._dropGroupCoveredMembers(
+      Array.isArray(controlled) ? controlled : [], capability);
     const empty = { groups: [], uncovered: [...inputList] };
     if (!this._zigbeeGroups || this._zigbeeGroups.size === 0) return empty;
     if (inputList.length < 2) return empty;
@@ -4275,10 +4288,14 @@ class SpatialLightColorCard extends HTMLElement {
     for (const cand of pickedCands) for (const m of cand.members) coveredLights.add(m);
 
     // Uncovered: non-light entities pass through; lights pass through only
-    // if not covered by a picked group.
+    // if not covered by a picked group. A picked group that is itself in the
+    // selection was just commanded by its own groupcast, so it is not sent
+    // again with the leftovers.
+    const picked = new Set(pickedCands.map(c => c.groupId));
     const uncovered = [];
     for (const id of inputList) {
       if (id.startsWith('light.') && coveredLights.has(id)) continue;
+      if (picked.has(id)) continue;
       uncovered.push(id);
     }
     return { groups: pickedCands.map(c => c.groupId), uncovered };
@@ -4522,7 +4539,6 @@ class SpatialLightColorCard extends HTMLElement {
           </div>
           ${controlsPosition === 'below' ? this._renderControlsBelow(controlContext) : ''}
         </div>
-        ${this._renderYamlModal()}
         <div class="sr-announcer" aria-live="polite"></div>
       </ha-card>
       ${this._renderWallEditorOverlay()}
@@ -4568,25 +4584,14 @@ class SpatialLightColorCard extends HTMLElement {
     this._cfFitKey = null;
     this._els.controlsBelow = this.shadowRoot.getElementById('controlsBelow');
     this._els.powerToggle = this.shadowRoot.getElementById('powerToggle');
-    this._els.switchOnly = this.shadowRoot.getElementById('switchOnly');
     this._els.switchOnlyOff = this.shadowRoot.getElementById('switchOnlyOff');
     this._els.switchOnlyOn = this.shadowRoot.getElementById('switchOnlyOn');
     this._els.switchOnlyNote = this.shadowRoot.getElementById('switchOnlyNote');
     this._els.brightnessSlider = this.shadowRoot.getElementById('brightnessSlider');
-    this._els.brightnessValue = this.shadowRoot.getElementById('brightnessValue');
     this._els.temperatureSlider = this.shadowRoot.getElementById('temperatureSlider');
-    this._els.temperatureValue = this.shadowRoot.getElementById('temperatureValue');
     this._els.colorBars = this.shadowRoot.getElementById('colorBars');
     this._els.hueSlider = this.shadowRoot.getElementById('hueSlider');
     this._els.tintSlider = this.shadowRoot.getElementById('tintSlider');
-    this._els.yamlModal = this.shadowRoot.getElementById('yamlModal');
-    this._els.yamlOutput = this.shadowRoot.getElementById('yamlOutput');
-    // Populate the YAML modal contents via textContent (NOT innerHTML) so that
-    // user-controlled config values (title, labels, entity IDs, etc.) cannot
-    // become HTML at render time.
-    if (this._els.yamlOutput) {
-      this._els.yamlOutput.textContent = this._generateYAML();
-    }
     this._els.announcer = this.shadowRoot.querySelector('.sr-announcer');
 
 
@@ -5105,8 +5110,8 @@ class SpatialLightColorCard extends HTMLElement {
         border: 2px solid var(--light-border-baked, var(--light-color, rgba(255,255,255,0.3)));
       }
       .light.icon-only.on::before {
-        border-color: var(--light-border-baked, var(--light-color, #ffa500));
-        box-shadow: var(--light-shadow-baked, 0 0 8px var(--light-color, #ffa500));
+        border-color: var(--light-border-baked, var(--light-color, rgb(255, 255, 255)));
+        box-shadow: var(--light-shadow-baked, 0 0 8px var(--light-color, rgb(255, 255, 255)));
       }
       .light.icon-only.off::before {
         border-color: rgba(255,255,255,0.25);
@@ -5162,7 +5167,7 @@ class SpatialLightColorCard extends HTMLElement {
       .light.icon-only.selected.on::before {
         border-color: var(--accent-primary);
         background: color-mix(in srgb, var(--accent-primary) 8%, transparent);
-        box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-primary) 30%, transparent), 0 0 12px color-mix(in srgb, var(--accent-primary) 55.00000000000001%, transparent), var(--light-shadow-baked, 0 0 8px var(--light-color, #ffa500));
+        box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-primary) 30%, transparent), 0 0 12px color-mix(in srgb, var(--accent-primary) 55.00000000000001%, transparent), var(--light-shadow-baked, 0 0 8px var(--light-color, rgb(255, 255, 255)));
       }
 
       /* Minimal UI mode - hides circles completely, shows only icons */
@@ -5213,7 +5218,7 @@ class SpatialLightColorCard extends HTMLElement {
       .light.minimal-ui.selected.on::before {
         border-color: var(--accent-primary);
         background: color-mix(in srgb, var(--accent-primary) 8%, transparent);
-        box-shadow: 0 0 10px color-mix(in srgb, var(--accent-primary) 45%, transparent), var(--light-shadow-baked, 0 0 8px var(--light-color, #ffa500));
+        box-shadow: 0 0 10px color-mix(in srgb, var(--accent-primary) 45%, transparent), var(--light-shadow-baked, 0 0 8px var(--light-color, rgb(255, 255, 255)));
       }
 
       /* Colored halo for icon-only / minimal-ui modes. Replaces the
@@ -5852,6 +5857,14 @@ class SpatialLightColorCard extends HTMLElement {
       .presets-row:not(.has-presets) .power-separator,
       .presets-row:not(.has-presets) .presets-area,
       .presets-row > .power-separator:first-child { display: none; } /* no toggle → nothing to separate */
+      /* A row with nothing in it -- no power toggle and no presets -- is 0px
+         tall but is still a flex item, so it cost the panel one gap (12px, 8px
+         when tight). .is-empty is set in JS, not with :has(), which needs
+         Safari 15.4. In switch-only mode the toggle is hidden with the bars,
+         so there the row is empty whenever it has no presets. */
+      .presets-row.is-empty,
+      .controls-floating.switch-only-mode .presets-row:not(.has-presets),
+      .controls-below.switch-only-mode .presets-row:not(.has-presets) { display: none; }
 
       .preset-separator {
         width: 1px; height: 20px; background: rgba(255,255,255,0.12);
@@ -5943,8 +5956,8 @@ class SpatialLightColorCard extends HTMLElement {
 
 
       /* Power toggle: group on/off for the controlled lights. Anchors the
-         presets row (beside the wheel on mobile, under the sliders on
-         desktop) so the sliders keep their full width. Filled = all on
+         presets row, under the colour bars, so the bars keep their full
+         width. Filled = all on
          (press turns off); accent outline = mixed (press turns the rest
          on); neutral = all off. */
       .power-toggle {
@@ -5968,30 +5981,6 @@ class SpatialLightColorCard extends HTMLElement {
         box-shadow: 0 0 0 2px var(--accent-primary, #6366f1), 0 0 0 4px color-mix(in srgb, var(--accent-primary) 35%, transparent);
       }
 
-
-      .modal-overlay {
-        position: fixed; inset: 0; background: rgba(0,0,0,0.8); backdrop-filter: blur(8px);
-        display:none; align-items:center; justify-content:center; z-index:1000; padding:16px;
-      }
-      .modal-overlay.visible { display:flex; }
-      .modal {
-        background: var(--surface-secondary); border:1px solid var(--border-medium); border-radius:12px; padding:20px; max-width: 700px; width:100%; max-height: 80vh; overflow:auto; box-shadow: var(--shadow-md);
-      }
-      .modal-header { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; }
-      .modal-title { font-size:18px; font-weight:600; color: var(--text-primary); letter-spacing: -0.01em; }
-      .modal-close {
-        width: 32px; height:32px; border:none; background:transparent; color: var(--text-tertiary);
-        border-radius:8px; cursor:pointer; font-size:24px; display:flex; align-items:center; justify-content:center;
-        transition: background var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
-      }
-      .modal-close:hover { background: var(--surface-tertiary); color: var(--text-secondary); }
-      .modal-close:active { transform: scale(0.96); }
-      .yaml-output {
-        background: var(--surface-primary); border:1px solid var(--border-subtle); border-radius: 8px; padding: 12px;
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
-        font-size: 12px; line-height: 1.6; color: var(--text-primary); white-space: pre; overflow-x: auto; user-select: all;
-      }
-      .modal-hint { margin-top: 8px; font-size:12px; color: var(--text-tertiary); text-align:center; }
 
       @media (max-width: 768px) {
         /* .controls-floating deliberately has NO width override here any more.
@@ -6022,7 +6011,6 @@ class SpatialLightColorCard extends HTMLElement {
         .color-bars { order: 1; width: 100%; }
         .presets-row {
           order: 2; flex: 0 1 auto; align-self: center;
-          max-width: calc(100% - 140px); /* 128px wheel + 12px gap */
           justify-content: center;
         }
         .presets-area {
@@ -6224,13 +6212,9 @@ class SpatialLightColorCard extends HTMLElement {
         width: 100cqh; direction: ltr;
         transform: translate(-50%, -50%) rotate(-90deg);
       }
-      .color-bar, .color-bar-input {
+      .color-bar-input {
         display: block; width: 100%; height: var(--color-bar-h, 34px);
         border-radius: 9px; min-width: 0;
-      }
-      .color-bar.preview {
-        background: var(--bar-preview, var(--accent-primary));
-        box-shadow: inset 0 0 0 1px rgba(0,0,0,0.18);
       }
       .color-bar-input {
         -webkit-appearance: none; appearance: none;
@@ -6328,9 +6312,6 @@ class SpatialLightColorCard extends HTMLElement {
       .empty-state-title { font-size: 16px; font-weight: 600; color: var(--text-secondary); }
       .empty-state-text { font-size: 13px; color: var(--text-tertiary); text-align: center; max-width: 280px; line-height: 1.5; }
 
-      .modal-close:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
-
-      /* Large color wheel overlay */
       /* ---------- Full-size wall editor ----------
          A <dialog> opened with showModal(), NOT a position:fixed div. Home
          Assistant's edit-card dialog animates with a transform, and a
@@ -6595,6 +6576,26 @@ class SpatialLightColorCard extends HTMLElement {
     return override.state_off || override.off || null;
   }
 
+  /**
+   * The colour of an entity that has none of its own: an on light with no
+   * `rgb_color` (brightness-only or on/off) and no colour override, or one
+   * whose colour cannot be parsed.
+   *
+   * A LIGHT is white, because that is what such a bulb emits; the picker
+   * already previews it so (`WHITE_RGB` on the brightness track). It used to
+   * be orange `#ffa500` on the markers, the halos, the field and the wall
+   * editor. Any other domain that can be 'on' without a colour (fan,
+   * automation, humidifier, an old-style group) keeps that orange: there it
+   * means "active", not a colour of light. Switches, input_booleans,
+   * binary_sensors and scenes never get here; they have colours in the
+   * config (`switch_on_color`, ...).
+   */
+  _colorlessColor(entity_id) {
+    return String(entity_id).startsWith('light.')
+      ? `rgb(${SpatialLightColorCard.WHITE_RGB.join(', ')})`
+      : '#ffa500';
+  }
+
   _resolveEntityColor(entity_id, isOn, attributes) {
     const [domain] = entity_id.split('.');
     const override = this._config.color_overrides?.[entity_id];
@@ -6623,7 +6624,7 @@ class SpatialLightColorCard extends HTMLElement {
         const [r, g, b] = attributes.rgb_color;
         return `rgb(${r}, ${g}, ${b})`;
       }
-      return '#ffa500';
+      return this._colorlessColor(entity_id);
     } else {
       const ov = getOverride('off');
       if (ov) return ov;
@@ -6879,6 +6880,7 @@ class SpatialLightColorCard extends HTMLElement {
       : 0;
     const brightnessColor = Array.isArray(avgState.color) ? `rgb(${avgState.color.join(',')})` : 'var(--accent-primary)';
     const presetsHtml = this._renderPresetsContent();
+    const powerHtml = this._renderPowerToggle(controlContext);
     return `
       <div class="controls-floating ${visible ? 'visible' : ''}" id="controlsFloating" role="region" aria-label="Light controls">
         <div class="cf-grip" id="cfGrip" role="button" tabindex="0"
@@ -6887,8 +6889,8 @@ class SpatialLightColorCard extends HTMLElement {
         ${this._config.room_tap ? '<div class="cf-room" id="cfRoom" aria-hidden="true" hidden></div>' : ''}
         ${this._colorBarsHTML(avgState, tempRange)}
         ${this._renderSwitchOnly()}
-        <div class="presets-row${presetsHtml ? ' has-presets' : ''}">
-          ${this._renderPowerToggle(controlContext)}
+        <div class="presets-row${presetsHtml ? ' has-presets' : ''}${(presetsHtml || powerHtml) ? '' : ' is-empty'}">
+          ${powerHtml}
           <div class="preset-separator power-separator" aria-hidden="true"></div>
           <div class="presets-area">${presetsHtml}</div>
         </div>
@@ -6905,12 +6907,13 @@ class SpatialLightColorCard extends HTMLElement {
       : 0;
     const brightnessColor = Array.isArray(avgState.color) ? `rgb(${avgState.color.join(',')})` : 'var(--accent-primary)';
     const presetsHtml = this._renderPresetsContent();
+    const powerHtml = this._renderPowerToggle(controlContext);
     return `
       <div class="controls-below ${(this._config.always_show_controls || this._selectedLights.size > 0 || this._config.default_entity) ? 'visible' : ''}" id="controlsBelow" role="region" aria-label="Light controls">
         ${this._colorBarsHTML(avgState, tempRange)}
         ${this._renderSwitchOnly()}
-        <div class="presets-row${presetsHtml ? ' has-presets' : ''}">
-          ${this._renderPowerToggle(controlContext)}
+        <div class="presets-row${presetsHtml ? ' has-presets' : ''}${(presetsHtml || powerHtml) ? '' : ' is-empty'}">
+          ${powerHtml}
           <div class="preset-separator power-separator" aria-hidden="true"></div>
           <div class="presets-area">${presetsHtml}</div>
         </div>
@@ -6918,20 +6921,6 @@ class SpatialLightColorCard extends HTMLElement {
     `;
   }
 
-  _renderYamlModal() {
-    return `
-      <div class="modal-overlay ${this._yamlModalOpen ? 'visible' : ''}" id="yamlModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
-        <div class="modal">
-          <div class="modal-header">
-            <span class="modal-title" id="modalTitle">Configuration YAML</span>
-            <button class="modal-close" id="closeModal" aria-label="Close">×</button>
-          </div>
-          <div class="yaml-output" id="yamlOutput" role="textbox" aria-multiline="true" aria-readonly="true"></div>
-          <div class="modal-hint">Select all (Cmd/Ctrl+A) and copy (Cmd/Ctrl+C)</div>
-        </div>
-      </div>
-    `;
-  }
   /**
    * Full-size wall editor.
    *
@@ -6940,8 +6929,7 @@ class SpatialLightColorCard extends HTMLElement {
    * floor plan at that size is guesswork. The dialog's layout is HA's and
    * cannot be restyled from inside the card's shadow root, so instead the card
    * puts up its own overlay: the same plan, the same gestures, at nearly the
-   * full viewport. Same fixed/z-index pattern the large colour wheel already
-   * uses.
+   * full viewport.
    */
   _renderWallEditorOverlay() {
     if (!this._wallEditMode) return '';
@@ -7282,7 +7270,7 @@ class SpatialLightColorCard extends HTMLElement {
       const cx = spos.x / 100 * rect.width;
       const cy = spos.y / 100 * rect.height;
       let rgb = this._parseColorToRGB(this._resolveEntityColor(id, !!isOn, st ? st.attributes : {}));
-      if (!rgb) rgb = { r: 255, g: 165, b: 0 };
+      if (!rgb) rgb = this._parseColorToRGB(this._colorlessColor(id));
 
       const isPicked = lightsMode && this._lightStageSelected === id;
       const isListed = this._editorHighlightEntity === id;
@@ -7465,9 +7453,20 @@ class SpatialLightColorCard extends HTMLElement {
     const raf2 = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (cb) => setTimeout(cb, 16);
     raf2(() => {
       if (!overlay.isConnected) return;
+      // In the top layer (`:modal`) no ancestor can box it in. Width alone
+      // proved nothing: the dialog is `width: fit-content` under a 95vh cap, so
+      // a height-limited plan gives a narrow dialog on any wide screen, and
+      // this warned on every open at 1440x800 and 1920x1080. Not modal
+      // (showModal threw) or no `:modal` support: confined means short of the
+      // viewport in BOTH axes.
+      let modal = null;
+      try { modal = overlay.matches(':modal'); } catch (_) { /* no :modal */ }
+      if (modal === true) return;
       const box = overlay.getBoundingClientRect();
       const vw = window.innerWidth || 0;
-      if (box.width > 0 && vw > 0 && box.width < vw * 0.9) {
+      const vh = window.innerHeight || 0;
+      if (box.width > 0 && vw > 0 && box.width < vw * 0.9
+        && !(vh > 0 && box.height >= vh * 0.9)) {
         console.warn(
           `[spatial-lights-card] wall editor is confined to ${Math.round(box.width)}x`
           + `${Math.round(box.height)} instead of the ${vw}px viewport - an ancestor is`
@@ -7559,9 +7558,6 @@ class SpatialLightColorCard extends HTMLElement {
       // don't change the color stops.
       this._els.brightnessSlider.style.setProperty('--slider-fill', brightnessColor);
     }
-    if (this._els.brightnessValue && !brightnessActive) {
-      this._els.brightnessValue.textContent = `${Math.round((brightness / 255) * 100)}%`;
-    }
     if (this._els.temperatureSlider) {
       if (this._els.temperatureSlider.min !== String(tempRange.min)) {
         this._els.temperatureSlider.min = String(tempRange.min);
@@ -7574,9 +7570,6 @@ class SpatialLightColorCard extends HTMLElement {
         this._els.temperatureSlider.style.setProperty('--slider-percent', `${tempPercent}%`);
         this._els.temperatureSlider.style.setProperty('--slider-ratio', `${tempPercent / 100}`);
       }
-    }
-    if (this._els.temperatureValue && !temperatureActive) {
-      this._els.temperatureValue.textContent = `${temperature}K`;
     }
 
     // CAPABILITY SHAPING. A bar no controlled light can obey is removed, not
@@ -7664,13 +7657,6 @@ class SpatialLightColorCard extends HTMLElement {
         // The track carries the colour AT this brightness, so it repaints as
         // the thumb moves.
         this._paintBrightnessPreview();
-        if (this._els.brightnessValue) {
-          this._els.brightnessValue.textContent =
-            `${Math.max(SpatialLightColorCard.BRIGHTNESS_MIN_PCT,
-              Math.round((parseInt(el.value, 10) / 255) * 100))}%`;
-        }
-      } else if (el.id === 'temperatureSlider' && this._els.temperatureValue) {
-        this._els.temperatureValue.textContent = `${el.value}K`;
       } else if (el.id === 'hueSlider' || el.id === 'tintSlider') {
         // Picking a colour means picking it at full saturation. Before
         // _syncColorBars/_colorBarsRGB, which read tintSlider.value back out
@@ -8245,7 +8231,6 @@ class SpatialLightColorCard extends HTMLElement {
       this._holdPulseTimer = null;
     }
     this._moreInfoOpen = false;
-    this._largeWheelGesture = null;
     this._cancelLiveWheelThrottle();
     for (const kind of Object.keys(this._sliderCommitTimers)) {
       if (this._sliderCommitTimers[kind]) {
@@ -8490,25 +8475,6 @@ class SpatialLightColorCard extends HTMLElement {
       });
     }
 
-    // Modal close
-    const closeModal = this.shadowRoot.getElementById('closeModal');
-    if (closeModal) {
-      closeModal.addEventListener('click', () => {
-        this._yamlModalOpen = false;
-        if (this._els.yamlModal) this._els.yamlModal.classList.remove('visible');
-        this._syncOverlayState();
-      });
-    }
-    if (this._els.yamlModal) {
-      this._els.yamlModal.addEventListener('click', (e) => {
-        if (e.target === this._els.yamlModal) {
-          this._yamlModalOpen = false;
-          this._els.yamlModal.classList.remove('visible');
-          this._syncOverlayState();
-        }
-      });
-    }
-
     // Controls events
     // The colour bars are ordinary range inputs, so they reuse the slider
     // gesture (pointer capture, the vertical-scroll heuristic, the commit on
@@ -8584,91 +8550,6 @@ class SpatialLightColorCard extends HTMLElement {
       if (kind === 'brightness') this._handleBrightnessChange();
       else this._handleTemperatureChange();
     }, COMMIT_DEBOUNCE);
-  }
-
-  _rerenderLightIconsOnly() {
-    const nodes = this.shadowRoot.querySelectorAll('.light');
-    nodes.forEach(light => {
-      const entity = light.dataset.entity;
-      const iconWrap = light.querySelector('.light-icon, ha-icon, ha-svg-icon, .light-icon-emoji');
-      if (iconWrap) iconWrap.remove();
-      if (this._config.show_entity_icons || this._config.icon_only_mode) {
-        const iconData = this._getEntityIconData(entity);
-        light.insertAdjacentHTML('afterbegin', this._renderIcon(iconData));
-      }
-    });
-    this._refreshEntityIcons();
-  }
-
-  _rerenderLightsForDisplayMode() {
-    // Re-render lights to apply icon-only mode changes
-    const nodes = this.shadowRoot.querySelectorAll('.light');
-    nodes.forEach(light => {
-      const entity_id = light.dataset.entity;
-      const st = this._hass?.states[entity_id];
-      if (!st) return;
-
-      const [domain] = entity_id.split('.');
-      const isOn = st.state === 'on';
-      const color = this._resolveEntityColor(entity_id, isOn, st.attributes);
-
-      // Determine if this light should be icon-only
-      const isIconOnly = this._config.icon_only_overrides[entity_id] !== undefined
-        ? this._config.icon_only_overrides[entity_id]
-        : this._config.icon_only_mode;
-
-      // Toggle icon-only class
-      light.classList.toggle('icon-only', isIconOnly);
-      light.classList.toggle('has-off-color',
-        !isOn && entity_id.split('.')[0] !== 'scene' && !!this._explicitOffColor(entity_id));
-
-      // Update background/color styling. minimal_ui belongs in this test as
-      // much as icon-only -- both paint the glyph rather than a disc, and
-      // leaving it out stripped --light-color off every minimal-ui light
-      // whenever the display mode was re-applied.
-      if (isIconOnly || !!this._config.minimal_ui) {
-        light.style.background = 'transparent';
-        if (color !== 'transparent') {
-          light.style.setProperty('--light-color', color);
-        } else {
-          light.style.removeProperty('--light-color');
-        }
-      } else {
-        light.style.removeProperty('--light-color');
-        if (color !== 'transparent') {
-          light.style.background = color;
-        } else {
-          light.style.background = '';
-        }
-      }
-
-      // Ensure icons are present in icon-only mode
-      const iconWrap = light.querySelector('.light-icon, ha-icon, ha-svg-icon, .light-icon-emoji');
-      if (isIconOnly && !iconWrap) {
-        const iconData = this._getEntityIconData(entity_id);
-        light.insertAdjacentHTML('afterbegin', this._renderIcon(iconData));
-      } else if (!isIconOnly && !this._config.show_entity_icons && iconWrap) {
-        iconWrap.remove();
-      }
-    });
-    this._refreshEntityIcons();
-  }
-
-  _updateLightSizes() {
-    // Update all light sizes via CSS custom property
-    const nodes = this.shadowRoot.querySelectorAll('.light');
-    const defaultSize = this._config.light_size;
-    const defaultIconScale = defaultSize / 56;
-
-    nodes.forEach(light => {
-      const entity_id = light.dataset.entity;
-      const lightSize = this._config.size_overrides[entity_id] || defaultSize;
-      const iconScale = lightSize / 56;
-
-      // Apply size
-      light.style.setProperty('--light-size', `${lightSize}px`);
-      light.style.setProperty('--icon-scale', iconScale.toFixed(2));
-    });
   }
 
   _commitSelection(newSelection) {
@@ -8853,10 +8734,8 @@ class SpatialLightColorCard extends HTMLElement {
     if (e.key === 'Escape') {
       // Only intercept Escape if there's something for us to close/clear,
       // otherwise let Escape behave normally for the rest of the dashboard.
-      if (!cardEngaged && this._selectedLights.size === 0 && !this._yamlModalOpen && !this._moreInfoOpen) return;
+      if (!cardEngaged && this._selectedLights.size === 0 && !this._moreInfoOpen) return;
       this._selectedLights.clear();
-      if (this._yamlModalOpen) this._yamlModalOpen = false;
-      if (this._els.yamlModal) this._els.yamlModal.classList.remove('visible');
       if (this._moreInfoOpen) {
         this.dispatchEvent(new CustomEvent('hass-more-info', {
           detail: { entityId: null },
@@ -9841,7 +9720,7 @@ class SpatialLightColorCard extends HTMLElement {
     this._pendingTap = null;
     this._longPressTriggered = false;
     this._holdArm = null;
-    // Color-wheel gesture state
+    // The colour bars' live-apply throttle
     this._cancelLiveWheelThrottle();
     this._suppressPresetClick = false;
     // H12: commit any pending slider value so end-of-gesture survives DOM rebuild.
@@ -10992,17 +10871,11 @@ class SpatialLightColorCard extends HTMLElement {
   }
 
   _syncOverlayState() {
-    const overlayActive = this._yamlModalOpen || this._moreInfoOpen;
+    const overlayActive = this._moreInfoOpen;
     this.classList.toggle('overlay-active', overlayActive);
   }
 
   /** ---------- Color control ---------- */
-  _getScrollPosition() {
-    if (typeof window === 'undefined') return { x: 0, y: 0 };
-    const x = typeof window.scrollX === 'number' ? window.scrollX : window.pageXOffset || 0;
-    const y = typeof window.scrollY === 'number' ? window.scrollY : window.pageYOffset || 0;
-    return { x, y };
-  }
   /**
    * The selection band's colour as `[r, g, b]`, or null to keep the defaults.
    *
@@ -11118,22 +10991,6 @@ class SpatialLightColorCard extends HTMLElement {
     return temps;
   }
 
-  _replaceOrInsert(parent, selector, html, insertPosition = 'beforeend') {
-    const existing = parent.querySelector(selector);
-    if (html) {
-      const temp = document.createElement('div');
-      temp.innerHTML = html;
-      const newEl = temp.firstElementChild;
-      if (existing) {
-        parent.replaceChild(newEl, existing);
-      } else {
-        parent.insertAdjacentHTML(insertPosition, html);
-      }
-    } else if (existing) {
-      existing.remove();
-    }
-  }
-
   _refreshColorPresets() {
     if (!this.shadowRoot) return;
 
@@ -11146,7 +11003,10 @@ class SpatialLightColorCard extends HTMLElement {
       presetsAreas.forEach(area => {
         area.innerHTML = combinedHtml;
         const row = area.closest('.presets-row');
-        if (row) row.classList.toggle('has-presets', !!combinedHtml);
+        if (row) {
+          row.classList.toggle('has-presets', !!combinedHtml);
+          row.classList.toggle('is-empty', !combinedHtml && !row.querySelector('.power-toggle'));
+        }
       });
       this._bindPresetHandlers();
       this._refreshEffectPresetIcons();
@@ -12312,7 +12172,6 @@ class SpatialLightColorCard extends HTMLElement {
     // dblclick costs nothing: clearing an absent position and removing an
     // absent class are both no-ops.
     grip.addEventListener('dblclick', resumeTracking);
-    this._gripResume = resumeTracking;
     // The grip is focusable and announces itself as a button, so it has to be
     // operable from the keyboard or that role is a lie: arrows nudge, Escape
     // returns to automatic placement.
@@ -13194,9 +13053,6 @@ class SpatialLightColorCard extends HTMLElement {
       this._els.temperatureSlider.value = String(kelvin);
       this._updateSliderVisual(this._els.temperatureSlider);
     }
-    if (this._els.temperatureValue) {
-      this._els.temperatureValue.textContent = `${kelvin}K`;
-    }
     this._announceApplied(`${kelvin} Kelvin`, controlled);
   }
 
@@ -13255,10 +13111,6 @@ class SpatialLightColorCard extends HTMLElement {
       return;
     }
     const clamped = Math.min(255, Math.max(SpatialLightColorCard.BRIGHTNESS_MIN, val));
-    if (this._els.brightnessValue) {
-      this._els.brightnessValue.textContent =
-        `${Math.max(SpatialLightColorCard.BRIGHTNESS_MIN_PCT, Math.round((clamped / 255) * 100))}%`;
-    }
     this._updateSliderVisual(this._els.brightnessSlider);
     this._paintBrightnessPreview();
     this._pendingBrightness = clamped;
@@ -13299,7 +13151,6 @@ class SpatialLightColorCard extends HTMLElement {
       this._updateSliderVisual(e.target);
       return;
     }
-    if (this._els.temperatureValue) this._els.temperatureValue.textContent = `${k}K`;
     this._updateSliderVisual(this._els.temperatureSlider);
     this._pendingTemperature = k;
   }
@@ -13515,24 +13366,48 @@ class SpatialLightColorCard extends HTMLElement {
    * earlier version tracked a sticky force flag that nothing ever read.
    */
   _requestLightFieldDraw() {
-    if (!this._fieldCanvasNeeded || this._fieldFailed) return;
+    // A failed field still draws the walls (below); only a second failure,
+    // in that walls-only draw, stops the drawing altogether.
+    if (!this._fieldCanvasNeeded || (this._fieldFailed && this._wallsFailed)) return;
     if (this._lightFieldFrame != null || this._lightFieldTimer != null) return;
 
     const run = () => {
       this._clearLightFieldSchedule();
+      // Latched before this draw, the draw can only be the walls-only one:
+      // _fieldActive is false while _fieldFailed holds. A card that projects
+      // no light at all (walls only: `show_walls: always`, or wall mode) is in
+      // the same position: there is no field to fail, so a throw here is the
+      // walls failing, and calling it a field failure only warned wrongly and
+      // re-rendered to retry the same throwing draw. _fieldActive reads config
+      // alone, and setConfig clears both latches.
+      const wallsOnly = this._fieldFailed || !this._fieldActive;
       try {
         this._renderLightField();
       } catch (err) {
+        // A throw can leave a clip and a save on the KEPT scratch
+        // (_paintFieldRegion undoes one save, not one a fill made). Zeroing it
+        // resets its context, so no later repaint inherits them.
+        this._releaseFieldScratch();
+        if (wallsOnly) {
+          // The walls threw too. Their own latch, and no re-render: the DOM
+          // already matches a failed field, and re-rendering to retry a draw
+          // that throws is a loop. Both latches, so both draw guards stop on a
+          // walls-only card too, whose field latch was never set.
+          this._fieldFailed = true;
+          this._wallsFailed = true;
+          console.warn('[spatial-lights-card] walls disabled after error:', err);
+          return;
+        }
         // A renderer that throws inside updateLights would take the whole
         // card down with it. Latch off instead and leave the plan readable.
         this._fieldFailed = true;
         console.warn('[spatial-lights-card] light field disabled after error:', err);
         // _fieldActive is now false, but the DOM was built for a live field.
         // Re-render so it matches: the canvas goes unless the walls still need
-        // it (and nothing draws on it while the latch holds), and every
-        // icon-only / minimal-ui marker gets back its .light-halo (the halo
-        // gate gives one to every marker while no field is live). There is
-        // no other renderer to take over: the card
+        // it (and while the latch holds only the walls are drawn on it), and
+        // every icon-only / minimal-ui marker gets back its .light-halo (the
+        // halo gate gives one to every marker while no field is live). There
+        // is no other renderer to take over: the card
         // shows markers only until a setConfig clears the latch.
         if (this._hass && this._config && this._config.entities) {
           try { this._renderAll(); } catch (_) { /* nothing left to try */ }
@@ -14105,7 +13980,10 @@ class SpatialLightColorCard extends HTMLElement {
    * exactly as before.
    */
   _renderLightField(targetCanvas, targetRect, view) {
-    if (this._fieldFailed) return;
+    // A failed field keeps drawing the walls: with _fieldFailed set,
+    // _fieldActive is false and the walls-only branch below is all that runs.
+    // Returning here blanked the canvas the walls had kept.
+    if (this._fieldFailed && this._wallsFailed) return;
     // Parameterised so the full-size wall editor can paint the same field on
     // its own, much larger canvas. Defaults to the in-card layer.
     const cv = targetCanvas || (this._els && this._els.lightField);
@@ -14114,7 +13992,10 @@ class SpatialLightColorCard extends HTMLElement {
     if (!rect) return;
 
     const ctx = cv.getContext('2d');
-    if (!ctx) { this._fieldFailed = true; return; }
+    // Thrown, so _requestLightFieldDraw's one catch latches AND re-renders;
+    // setting the latch here skipped the re-render, leaving a blank canvas
+    // and no halos until something else re-rendered.
+    if (!ctx) throw new Error('light field canvas has no 2D context');
 
     // `view` decouples the CANVAS from the PLAN. Zoomed in, the plan is many
     // times the size of what you can see, and sizing the canvas to the plan
@@ -14185,7 +14066,7 @@ class SpatialLightColorCard extends HTMLElement {
 
       let rgb = gc && gc.color ? this._fieldRGB(gc.color) : null;
       if (!rgb) rgb = this._fieldRGB(this._resolveEntityColor(entityId, true, st.attributes));
-      if (!rgb) rgb = { r: 255, g: 165, b: 0 };
+      if (!rgb) rgb = this._fieldRGB(this._colorlessColor(entityId));
 
       const em = this._getFieldEmitter(entityId, gc, rect, ratio);
       if (em.alpha <= 0.001) continue;
@@ -14454,8 +14335,9 @@ class SpatialLightColorCard extends HTMLElement {
     // the next repaint to clear and stroke the walls under. The finally
     // undoes ONE save: enough for a throw before a fill saves its own state.
     // A throw inside _fillFieldPolygon after its own save() leaves one level
-    // behind; _requestLightFieldDraw's catch then latches _fieldFailed, and
-    // the scratch is made afresh before the field paints again.
+    // behind; _requestLightFieldDraw's catch then releases the scratch (a
+    // size write resets a canvas's context), so the next partial repaint
+    // starts on a fresh one.
     try {
       sctx.beginPath();
       sctx.rect(x0, y0, w, h);
@@ -16882,270 +16764,6 @@ class SpatialLightColorCard extends HTMLElement {
     this._templateResults.clear();
   }
 
-  /** ---------- YAML generation ---------- */
-  _generateYAML() {
-    const indent = '  ';
-    const yamlLines = [`type: custom:spatial-light-color-card`];
-
-    if (this._config.title) yamlLines.push(`title: ${this._config.title}`);
-    yamlLines.push(`canvas_height: ${this._config.canvas_height}`);
-    if (this._config.plan_rotation) yamlLines.push(`plan_rotation: ${this._config.plan_rotation}`);
-    if (this._config.aspect_ratio) {
-      yamlLines.push(`aspect_ratio: "${this._config.aspect_ratio.w}:${this._config.aspect_ratio.h}"`);
-    }
-    yamlLines.push(`grid_size: ${this._config.grid_size}`);
-    if (this._config.label_mode) yamlLines.push(`label_mode: ${this._config.label_mode}`);
-    yamlLines.push(`always_show_controls: ${!!this._config.always_show_controls}`);
-    yamlLines.push(`controls_below: ${!!this._config.controls_below}`);
-    yamlLines.push(`show_entity_icons: ${!!this._config.show_entity_icons}`);
-    if (this._config.show_power_button === false) yamlLines.push('show_power_button: false');
-    yamlLines.push(`switch_single_tap: ${!!this._config.switch_single_tap}`);
-    if (this._config.canvas_touch_scroll === false) yamlLines.push('canvas_touch_scroll: false');
-    if (this._config.selection_mode === 'lasso') yamlLines.push('selection_mode: lasso');
-    if (this._config.selection_swap_hold) {
-      yamlLines.push(`selection_swap_hold: ${this._config.selection_swap_hold}`);
-    }
-    if (this._config.room_tap) yamlLines.push('room_tap: true');
-    if (this._config.room_auto_doorways === false) yamlLines.push('room_auto_doorways: false');
-    if (this._config.room_dividers && this._config.room_dividers.length) {
-      yamlLines.push('room_dividers:');
-      this._config.room_dividers.forEach((w) => {
-        yamlLines.push(`  - {x1: ${+w.x1.toFixed(2)}, y1: ${+w.y1.toFixed(2)}, x2: ${+w.x2.toFixed(2)}, y2: ${+w.y2.toFixed(2)}}`);
-      });
-    }
-    if (this._config.selection_color) {
-      yamlLines.push(`selection_color: [${this._config.selection_color.join(', ')}]`);
-    }
-    if (this._config.theme_mode && this._config.theme_mode !== 'auto') {
-      yamlLines.push(`theme_mode: ${this._config.theme_mode}`);
-    }
-    if (this._config.theme && Object.keys(this._config.theme).length > 0) {
-      yamlLines.push('theme:');
-      for (const [k, v] of Object.entries(this._config.theme)) {
-        yamlLines.push(typeof v === 'string' ? `  ${k}: "${v}"` : `  ${k}: ${v}`);
-      }
-    }
-    yamlLines.push(`icon_style: ${this._config.icon_style}`);
-    if (this._config.default_entity) yamlLines.push(`default_entity: ${this._config.default_entity}`);
-    if (Number.isFinite(this._config.temperature_min)) yamlLines.push(`temperature_min: ${this._config.temperature_min}`);
-    if (Number.isFinite(this._config.temperature_max)) yamlLines.push(`temperature_max: ${this._config.temperature_max}`);
-
-    // Light size settings
-    if (this._config.light_size !== 56) yamlLines.push(`light_size: ${this._config.light_size}`);
-    if (this._config.color_bar_height !== 34) yamlLines.push(`color_bar_height: ${this._config.color_bar_height}`);
-    if (this._config.icon_only_mode) yamlLines.push(`icon_only_mode: true`);
-
-    // Per-entity size overrides
-    if (this._config.lumens_overrides && Object.keys(this._config.lumens_overrides).length) {
-      yamlLines.push('lumens_overrides:');
-      Object.entries(this._config.lumens_overrides).forEach(([entity, lm]) => {
-        yamlLines.push(`${indent}${entity}: ${lm}`);
-      });
-    }
-
-    if (this._config.size_overrides && Object.keys(this._config.size_overrides).length) {
-      yamlLines.push('size_overrides:');
-      Object.entries(this._config.size_overrides).forEach(([entity, size]) => {
-        yamlLines.push(`${indent}${entity}: ${size}`);
-      });
-    }
-
-    // Per-entity "not affected by group selection"
-    if (this._config.group_exempt_overrides && Object.keys(this._config.group_exempt_overrides).length) {
-      yamlLines.push('group_exempt_overrides:');
-      Object.keys(this._config.group_exempt_overrides).forEach((entity) => {
-        yamlLines.push(`${indent}${entity}: true`);
-      });
-    }
-
-    // Per-entity icon-only overrides
-    if (this._config.icon_only_overrides && Object.keys(this._config.icon_only_overrides).length) {
-      yamlLines.push('icon_only_overrides:');
-      Object.entries(this._config.icon_only_overrides).forEach(([entity, val]) => {
-        yamlLines.push(`${indent}${entity}: ${val}`);
-      });
-    }
-
-    // Colors
-    if (this._config.switch_on_color !== '#ffa500') yamlLines.push(`switch_on_color: "${this._config.switch_on_color}"`);
-    if (this._config.switch_off_color !== '#3a3a3a') yamlLines.push(`switch_off_color: "${this._config.switch_off_color}"`);
-    if (this._config.scene_color !== '#6366f1') yamlLines.push(`scene_color: "${this._config.scene_color}"`);
-    if (this._config.binary_sensor_on_color !== '#4caf50') yamlLines.push(`binary_sensor_on_color: "${this._config.binary_sensor_on_color}"`);
-    if (this._config.binary_sensor_off_color !== '#2a2a2a') yamlLines.push(`binary_sensor_off_color: "${this._config.binary_sensor_off_color}"`);
-
-    if (this._config.color_overrides && Object.keys(this._config.color_overrides).length) {
-      yamlLines.push('color_overrides:');
-      Object.entries(this._config.color_overrides).forEach(([entity, val]) => {
-        // `color:` with nothing after it is null. Every other reader skips
-        // it; this one threw on every full render, so the card never drew.
-        if (val === null || val === undefined) return;
-        if (typeof val === 'string') {
-          yamlLines.push(`${indent}${entity}: "${val}"`);
-        } else {
-          yamlLines.push(`${indent}${entity}:`);
-          if (val.state_on) yamlLines.push(`${indent}${indent}state_on: "${val.state_on}"`);
-          if (val.state_off) yamlLines.push(`${indent}${indent}state_off: "${val.state_off}"`);
-        }
-      });
-    }
-
-    if (this._config.color_presets && this._config.color_presets.length) {
-      yamlLines.push('color_presets:');
-      this._config.color_presets.forEach(color => {
-        yamlLines.push(`${indent}- "${color}"`);
-      });
-    }
-    if (Array.isArray(this._config.script_buttons) && this._config.script_buttons.length) {
-      yamlLines.push('script_buttons:');
-      this._config.script_buttons.forEach((b) => {
-        yamlLines.push(`${indent}- script: ${b.script}`);
-        yamlLines.push(`${indent}  name: "${b.name}"`);
-        yamlLines.push(`${indent}  icon: ${b.icon}`);
-        if (b.target_key !== 'entity_id') yamlLines.push(`${indent}  target_key: ${b.target_key}`);
-        if (b.pass_entities === false) yamlLines.push(`${indent}  pass_entities: false`);
-        if (b.data) yamlLines.push(`${indent}  data: ${JSON.stringify(b.data)}`);
-      });
-    }
-    if (this._config.show_live_colors) yamlLines.push(`show_live_colors: true`);
-
-    // Adaptive Lighting: emit only what deviates from the defaults
-    const al = this._config.adaptive_lighting;
-    if (al) {
-      const alLines = [];
-      if (al.enabled) alLines.push(`${indent}enabled: true`);
-      if (al.switch) alLines.push(`${indent}switch: ${al.switch}`);
-      if (al.name !== 'Adaptive') alLines.push(`${indent}name: ${al.name}`);
-      if (al.icon !== 'mdi:theme-light-dark') alLines.push(`${indent}icon: ${al.icon}`);
-      if (al.transition != null) alLines.push(`${indent}transition: ${al.transition}`);
-      if (al.turn_on_lights) alLines.push(`${indent}turn_on_lights: true`);
-      if (!al.adapt_brightness) alLines.push(`${indent}adapt_brightness: false`);
-      if (!al.adapt_color) alLines.push(`${indent}adapt_color: false`);
-      if (al.prefer_rgb_color) alLines.push(`${indent}prefer_rgb_color: true`);
-      if (!al.clear_manual_control) alLines.push(`${indent}clear_manual_control: false`);
-      if (alLines.length) {
-        yamlLines.push('adaptive_lighting:');
-        yamlLines.push(...alLines);
-      }
-    }
-
-    if (this._config.label_overrides && Object.keys(this._config.label_overrides).length) {
-      yamlLines.push('label_overrides:');
-      Object.entries(this._config.label_overrides).forEach(([entity, label]) => {
-        yamlLines.push(`${indent}${entity}: ${label}`);
-      });
-    }
-
-    if (this._config.background_image) {
-      const bg = this._config.background_image;
-      if (typeof bg === 'string') {
-        yamlLines.push(`background_image: ${bg}`);
-      } else {
-        yamlLines.push('background_image:');
-        if (bg.url) yamlLines.push(`${indent}url: ${bg.url}`);
-        if (bg.fit) yamlLines.push(`${indent}fit: ${bg.fit}`);
-        if (bg.size) yamlLines.push(`${indent}size: ${bg.size}`);
-        if (bg.rendering) yamlLines.push(`${indent}rendering: ${bg.rendering}`);
-        if (bg.auto_aspect !== undefined) yamlLines.push(`${indent}auto_aspect: ${bg.auto_aspect}`);
-
-        if (bg.position) yamlLines.push(`${indent}position: ${bg.position}`);
-        if (bg.repeat) yamlLines.push(`${indent}repeat: ${bg.repeat}`);
-        if (bg.blend_mode) yamlLines.push(`${indent}blend_mode: ${bg.blend_mode}`);
-        if (bg.opacity !== undefined) yamlLines.push(`${indent}opacity: ${bg.opacity}`);
-      }
-    }
-
-    // Light field — only emit the keys that differ from the defaults so the
-    // YAML modal stays readable.
-    const lf = this._config.light_field;
-    const lfDefaults = this._normalizeLightField(null);
-    // The block is emitted when `enabled` is on OR when any key differs from
-    // its default. Gating on `enabled` alone dropped wall_color and wall_width
-    // for any card that leaves projection to `glow.enabled` -- and walls are
-    // drawn there too, both while placing them and with show_walls: 'always'.
-    const lfKeys = lf
-      ? Object.keys(lfDefaults).filter((k) => k !== 'enabled' && lf[k] !== lfDefaults[k])
-      : [];
-    if (lf && (lf.enabled || lfKeys.length)) {
-      yamlLines.push('light_field:');
-      // Only when true. Emitting `enabled: false` is noise, and emitting
-      // nothing is correct: it re-parses to false. Emitting it unconditionally
-      // as true would turn projection on for every light without an authored
-      // `enabled` (see _lightProjects) the moment the user pasted their own
-      // YAML back.
-      if (lf.enabled) yamlLines.push(`${indent}enabled: true`);
-      lfKeys.forEach((k) => {
-        const v = lf[k];
-        // Strings are always quoted: an unquoted '#ff0000' is a YAML comment,
-        // so wall_color round-tripped as nothing at all.
-        yamlLines.push(`${indent}${k}: ${typeof v === 'string' ? JSON.stringify(v) : v}`);
-      });
-    }
-
-    if (Array.isArray(this._config.glow_walls) && this._config.glow_walls.length) {
-      yamlLines.push('glow_walls:');
-      this._config.glow_walls.forEach((w) => {
-        const r = (v) => Math.round(Number(v) * 100) / 100;
-        const door = w._door
-          ? `, entity: ${w._door.entity}${w._door.blocks_when === 'open' ? ', blocks_when: open' : ''}`
-          : '';
-        yamlLines.push(`${indent}- { x1: ${r(w.x1)}, y1: ${r(w.y1)}, x2: ${r(w.x2)}, y2: ${r(w.y2)}${door} }`);
-      });
-    }
-
-    yamlLines.push('entities:');
-    this._config.entities.forEach(ent => { yamlLines.push(`${indent}- ${ent}`); });
-
-    yamlLines.push('positions:');
-    Object.entries(this._config.positions).forEach(([ent, pos]) => {
-      yamlLines.push(`${indent}${ent}:`);
-      yamlLines.push(`${indent}${indent}x: ${Number(pos.x.toFixed ? pos.x.toFixed(2) : pos.x)}`);
-      yamlLines.push(`${indent}${indent}y: ${Number(pos.y.toFixed ? pos.y.toFixed(2) : pos.y)}`);
-    });
-
-    // Canvas elements
-    if (this._config.canvas_elements && this._config.canvas_elements.length) {
-      yamlLines.push('canvas_elements:');
-      this._config.canvas_elements.forEach(el => {
-        yamlLines.push(`${indent}- type: ${el.type}`);
-        if (el.id && !el.id.startsWith('canvas_el_')) yamlLines.push(`${indent}${indent}id: ${el.id}`);
-        yamlLines.push(`${indent}${indent}position:`);
-        yamlLines.push(`${indent}${indent}${indent}x: ${Number(el.position.x.toFixed ? el.position.x.toFixed(2) : el.position.x)}`);
-        yamlLines.push(`${indent}${indent}${indent}y: ${Number(el.position.y.toFixed ? el.position.y.toFixed(2) : el.position.y)}`);
-        if (el.icon) yamlLines.push(`${indent}${indent}icon: ${el.icon}`);
-        if (el.label) yamlLines.push(`${indent}${indent}label: "${el.label}"`);
-        if (el.entity) yamlLines.push(`${indent}${indent}entity: ${el.entity}`);
-        if (el.content) yamlLines.push(`${indent}${indent}content: "${el.content}"`);
-        if (el.type === 'link' && el.size !== 40) yamlLines.push(`${indent}${indent}size: ${el.size}`);
-        if (el.show_background === false) yamlLines.push(`${indent}${indent}show_background: false`);
-        if (el.type === 'sensor') {
-          if (el.prefix) yamlLines.push(`${indent}${indent}prefix: "${el.prefix}"`);
-          if (el.suffix !== null) yamlLines.push(`${indent}${indent}suffix: "${el.suffix}"`);
-          if (!el.show_icon) yamlLines.push(`${indent}${indent}show_icon: false`);
-        }
-        const writeAction = (key, action) => {
-          if (!action || action.action === 'none') return;
-          yamlLines.push(`${indent}${indent}${key}:`);
-          yamlLines.push(`${indent}${indent}${indent}action: ${action.action}`);
-          if (action.navigation_path) yamlLines.push(`${indent}${indent}${indent}navigation_path: ${action.navigation_path}`);
-          if (action.url_path) yamlLines.push(`${indent}${indent}${indent}url_path: ${action.url_path}`);
-          if (action.entity) yamlLines.push(`${indent}${indent}${indent}entity: ${action.entity}`);
-          if (action.service) yamlLines.push(`${indent}${indent}${indent}service: ${action.service}`);
-        };
-        writeAction('tap_action', el.tap_action);
-        writeAction('hold_action', el.hold_action);
-        writeAction('double_tap_action', el.double_tap_action);
-        if (el.style && Object.keys(el.style).length) {
-          yamlLines.push(`${indent}${indent}style:`);
-          Object.entries(el.style).forEach(([key, val]) => {
-            yamlLines.push(`${indent}${indent}${indent}${key}: ${typeof val === 'string' ? `"${val}"` : val}`);
-          });
-        }
-      });
-    }
-
-    return `${yamlLines.join('\n')}\n`;
-  }
-
   // Approximate card size for Lovelace masonry layout. 50px per row of canvas
   // height + 1 row for the controls area. With aspect_ratio the height is
   // width-dependent; estimate against a typical ~500px masonry column.
@@ -17198,6 +16816,9 @@ class SpatialLightColorCard extends HTMLElement {
       color_presets: [],
       show_live_colors: false,
       canvas_elements: [],
+      // A card fresh from the picker projects light: the documented
+      // one-liner, which diffuses every light nobody configured.
+      light_field: { enabled: true },
     };
   }
 }
@@ -17681,6 +17302,9 @@ class SpatialLightColorCardEditor extends HTMLElement {
       composed: true,
     }));
     requestAnimationFrame(() => { this._configFromEditor = false; });
+    // The editor does not re-render after its own edits, so a row whose
+    // state depends on another row is re-checked here.
+    this._syncReachRow();
   }
 
   /**
@@ -17718,7 +17342,9 @@ class SpatialLightColorCardEditor extends HTMLElement {
 
   /** Forget everything an entity owns. The single answer to "what does
    *  removing a light take with it", called by the Entities list and by the
-   *  full-size editor's own Remove. */
+   *  full-size editor's own Remove -- each only for an id no longer anywhere
+   *  in `entities`, because the maps are keyed by id and a duplicated light's
+   *  remaining row still owns them. */
   _pruneEntityKeys(entity) {
     if (!entity) return;
     for (const key of SpatialLightColorCardEditor.ENTITY_KEYED_OVERRIDES) {
@@ -18414,13 +18040,8 @@ class SpatialLightColorCardEditor extends HTMLElement {
       .wall-draw-open-btn:active { transform: scale(0.97); }
 
       .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-      .three-col { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
       @container sle-section (max-width: 400px) {
         .two-col { grid-template-columns: minmax(0, 1fr); }
-        .three-col { grid-template-columns: 1fr 1fr; }
-      }
-      @container sle-section (max-width: 260px) {
-        .three-col { grid-template-columns: minmax(0, 1fr); }
       }
       .slider-row { display: flex; align-items: center; gap: 12px; }
       .slider-row input[type="range"] {
@@ -18566,11 +18187,6 @@ class SpatialLightColorCardEditor extends HTMLElement {
       .effect-preset-row .remove-effect-preset:hover {
         background: rgba(255,0,0,0.1); color: var(--error-color, #db4437);
       }
-      .per-light-entity-group {
-        padding: 8px; border: 1px solid var(--divider-color, rgba(0,0,0,0.12));
-        border-radius: 8px; background: var(--secondary-background-color, #f5f5f5);
-      }
-      .per-light-entity-group + .per-light-entity-group { margin-top: 8px; }
 
       /* Canvas element editor styles */
       .ce-list { display: flex; flex-direction: column; gap: 4px; }
@@ -19883,8 +19499,9 @@ class SpatialLightColorCardEditor extends HTMLElement {
             </div>
             <div class="two-col">
               <div class="override-row"><label>Brightness</label><input type="number" id="cfgLfExposure" value="${lfCfg.exposure}" min="0" max="4" step="0.1"></div>
-              <div class="override-row"><label>Reach (px)</label><input type="number" id="cfgLfRadius" value="${lfCfg.radius}" min="4" max="4000" step="10"></div>
+              <div class="override-row"><label for="cfgLfRadius">Reach</label><input type="text" inputmode="decimal" id="cfgLfRadius" value="${lfCfg.radius}" placeholder="19% or 190" size="8"></div>
             </div>
+            <div class="sublabel" id="cfgLfRadiusNote" style="display:none;font-size:12px;color:var(--secondary-text-color, #727272);margin-top:-6px;">Reach is not used while the Emission rows above hold a setting: Width and Length size each light then. It sizes the plain round pool a light gets when they hold none.</div>
             <div class="two-col">
               <div class="override-row"><label>Ambient</label><input type="number" id="cfgLfAmbient" value="${lfCfg.ambient}" min="0" max="1" step="0.05"></div>
               <div class="override-row"><label>Soft shadows</label>
@@ -19896,6 +19513,12 @@ class SpatialLightColorCardEditor extends HTMLElement {
             <div class="override-row"><label>Quality</label>
               <select id="cfgLfQuality">
                 ${SpatialLightColorCard.LIGHT_FIELD_QUALITIES.map(q => `<option value="${q}"${lfCfg.quality === q ? ' selected' : ''}>${q}</option>`).join('')}
+              </select>
+            </div>
+            <div class="option-row">
+              <div><div class="label">Render scale</div><div class="sublabel">Paints the light at this fraction of full resolution and stretches it over the plan; walls stay sharp. Lower is faster on a slow tablet and softer.</div></div>
+              <select id="cfgLfRenderScale">
+                ${[...new Set([1, 0.75, 0.5, 0.25, lfCfg.render_scale])].sort((a, b) => b - a).map(s => `<option value="${s}"${lfCfg.render_scale === s ? ' selected' : ''}>${s === 1 ? 'Full (1)' : s}</option>`).join('')}
               </select>
             </div>
             </div>
@@ -20158,9 +19781,10 @@ class SpatialLightColorCardEditor extends HTMLElement {
     setVal('cfgBinarySensorOffColor', c.binary_sensor_off_color || '#2a2a2a');
     setVal('cfgBinarySensorOffColorPicker', c.binary_sensor_off_color || '#2a2a2a');
 
-    // Temperature
-    setVal('cfgTempMin', c.temperature_min != null ? c.temperature_min : '');
-    setVal('cfgTempMax', c.temperature_max != null ? c.temperature_max : '');
+    // Temperature: what the card uses, so a `temperature_range` shows too.
+    const tb = this._temperatureBounds();
+    setVal('cfgTempMin', tb.min != null ? tb.min : '');
+    setVal('cfgTempMax', tb.max != null ? tb.max : '');
 
     // Glow settings
     const g = c.glow || {};
@@ -20192,6 +19816,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
     // A block with no emission key paints the light field's round pool, not
     // the cone defaults the rows above just showed; say so.
     this._showGlowPoolEmission(root);
+    this._syncReachRow();
 
     // Custom CSS
     const cssEl = root.getElementById('cfgCustomCss');
@@ -20387,7 +20012,12 @@ class SpatialLightColorCardEditor extends HTMLElement {
         const idx = parseInt(btn.dataset.index, 10);
         const entity = this._config.entities[idx];
         this._config.entities.splice(idx, 1);
-        this._pruneEntityKeys(entity);
+        // Only once its LAST row is gone. A light listed twice has one set
+        // of settings, which both rows show and the save writes on the first
+        // of them; removing one row must leave it to the row that stays. The
+        // full-size editor's Remove reaches the prune the same way, by set
+        // difference (the positions-changed handler).
+        if (!this._config.entities.includes(entity)) this._pruneEntityKeys(entity);
         this._fireConfigChanged();
         this._render();
       });
@@ -21132,12 +20762,32 @@ class SpatialLightColorCardEditor extends HTMLElement {
     });
 
     // --- Temperature inputs ---
-    this._bindNumberInput('cfgTempMin', (val) => {
-      this._config.temperature_min = (val >= 1000 && val <= 10000) ? val : null;
-    });
-    this._bindNumberInput('cfgTempMax', (val) => {
-      this._config.temperature_max = (val >= 1000 && val <= 10000) ? val : null;
-    });
+    // The rows show what the card uses (_temperatureBounds), a
+    // `temperature_range` included, so an edit starts from that: the range
+    // is folded into the two keys, which win over it in the card. Left
+    // behind, it would come back the moment either key was cleared, and
+    // clearing could never reach Auto. Auto is an ABSENT key: clearing
+    // deletes it rather than saving `temperature_min: null`. A value
+    // outside 1000-10000 K changes nothing, and the row snaps back.
+    const editTemp = (key, val) => {
+      const c = this._config;
+      if (val == null || (val >= 1000 && val <= 10000)) {
+        const b = this._temperatureBounds();
+        const next = { temperature_min: b.min, temperature_max: b.max, [key]: val };
+        for (const k of ['temperature_min', 'temperature_max']) {
+          if (next[k] != null) c[k] = next[k];
+          else delete c[k];
+        }
+        delete c.temperature_range;
+      }
+      const shown = this._temperatureBounds();
+      for (const [id, v] of [['cfgTempMin', shown.min], ['cfgTempMax', shown.max]]) {
+        const el = root.getElementById(id);
+        if (el) el.value = v != null ? v : '';
+      }
+    };
+    this._bindNumberInput('cfgTempMin', (val) => editTemp('temperature_min', val));
+    this._bindNumberInput('cfgTempMax', (val) => editTemp('temperature_max', val));
 
     // --- Glow settings ---
     const ensureGlow = () => {
@@ -21358,12 +21008,36 @@ class SpatialLightColorCardEditor extends HTMLElement {
       });
     };
     lfNum('cfgLfExposure', 'exposure');
-    lfNum('cfgLfRadius', 'radius');
-    // Reach sizes the pool a block with no emission key paints, and the
-    // Emission rows show that pool (_glowPoolEmission); registered after the
-    // writer above, so it reads the new radius.
+    // Reach is a length like Width/Length: CSS px, or a share of the canvas
+    // ('19%', the default), and a percentage stays one. It is stored as the
+    // card's own normalizer reads it, so a value the card would ignore (0,
+    // '-5', 'abc') is not stored at all, and empty deletes the key. Either
+    // way the row then shows the reach the card uses, so it never reads
+    // blank while a pool is painted.
+    // Only a plain number (optionally `px`) or a plain percentage is a reach:
+    // '19%abc' or '25%%' is junk, never its leading digits read as px. One
+    // decimal comma is a decimal point, because that is what inputmode=
+    // "decimal" offers in comma locales ('25,5%' is 25.5%, not 25 px).
     const lfRadiusEl = root.getElementById('cfgLfRadius');
-    if (lfRadiusEl) lfRadiusEl.addEventListener('change', () => this._showGlowPoolEmission(root));
+    if (lfRadiusEl) {
+      lfRadiusEl.addEventListener('change', () => {
+        const proto = SpatialLightColorCard.prototype;
+        const bare = Object.create(proto);
+        const raw = lfRadiusEl.value.trim();
+        const txt = raw.replace(/^(\d*),(\d+)(?=\s*(?:%|px)?$)/i, '$1.$2');
+        const pct = /^(\d*\.?\d+)\s*%$/.exec(txt);
+        const px = pct ? null : /^(\d*\.?\d+(?:e[+-]?\d+)?)\s*(?:px)?$/i.exec(txt);
+        const val = pct ? `${Number(pct[1])}%` : (px ? Number(px[1]) : null);
+        const reach = val == null ? null : proto._normalizeGlowLength.call(bare, val, null);
+        if (raw === '') lfSet('radius', null);
+        else if (reach !== null) lfSet('radius', reach);
+        lfRadiusEl.value = proto._normalizeLightField.call(bare, this._config.light_field).radius;
+      });
+      // Reach sizes the pool a block with no emission key paints, and the
+      // Emission rows show that pool (_glowPoolEmission); registered after the
+      // writer above, so it reads the new radius.
+      lfRadiusEl.addEventListener('change', () => this._showGlowPoolEmission(root));
+    }
     lfNum('cfgLfAmbient', 'ambient');
     const lfSel = (id, key, asNumber) => {
       const el = root.getElementById(id);
@@ -21377,6 +21051,15 @@ class SpatialLightColorCardEditor extends HTMLElement {
     lfSel('cfgLfQuality', 'quality');
     lfSel('cfgLfShowWalls', 'show_walls');
     lfSel('cfgLfSamples', 'samples', true);
+    // 1 is the default (off), so it DELETES the key rather than writing
+    // `render_scale: 1` into every card that never asked for one.
+    const lfScaleEl = root.getElementById('cfgLfRenderScale');
+    if (lfScaleEl) {
+      lfScaleEl.addEventListener('change', () => {
+        const n = parseFloat(lfScaleEl.value);
+        lfSet('render_scale', n > 0 && n < 1 ? n : null);
+      });
+    }
 
     // --- Draw walls on the plan ---
     const wallDrawSwitch = root.getElementById('cfgWallDrawMode');
@@ -21569,6 +21252,15 @@ class SpatialLightColorCardEditor extends HTMLElement {
     }
 
     // --- Per-entity glow overrides ---
+    // A light's override left holding nothing goes, as the Disable glow
+    // switch below already does it: the card reads `{}` exactly like no
+    // override (_normalizeGlowOverrides drops it), so all it adds is noise --
+    // `glow: {}` on the light's own entry, since the save groups per light.
+    const pruneGlowOverride = (entity) => {
+      const map = this._config.glow_overrides;
+      const ov = map && map[entity];
+      if (ov && typeof ov === 'object' && !Array.isArray(ov) && Object.keys(ov).length === 0) delete map[entity];
+    };
     requestAnimationFrame(() => {
       root.querySelectorAll('.entity-overrides ha-switch[data-key="glowDisabled"]').forEach(sw => {
         sw.addEventListener('change', () => {
@@ -21603,7 +21295,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
         // has one, so a pool card seeds it first (see ensureGlowEmission).
         // Clearing does not: on a pool card the key it removes was inert.
         if (sel.value) { ensureGlowEmission(); this._config.glow_overrides[entity].shape = sel.value; }
-        else { delete this._config.glow_overrides[entity].shape; }
+        else { delete this._config.glow_overrides[entity].shape; pruneGlowOverride(entity); }
         // Show/hide per-entity custom shape textarea
         const csRow = root.querySelector(`.override-row[data-entity="${entity}"][data-key="glowCustomShapeRow"]`);
         if (csRow) csRow.style.display = sel.value === 'custom' ? 'flex' : 'none';
@@ -21618,7 +21310,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
         if (!this._config.glow_overrides[entity]) this._config.glow_overrides[entity] = {};
         const parsed = this._parseCustomShapeText(ta.value);
         if (parsed) { ensureGlowEmission(); this._config.glow_overrides[entity].custom_shape = parsed; }
-        else { delete this._config.glow_overrides[entity].custom_shape; }
+        else { delete this._config.glow_overrides[entity].custom_shape; pruneGlowOverride(entity); }
         this._fireConfigChanged();
       };
       ta.addEventListener('input', () => { clearTimeout(csTimer); csTimer = setTimeout(parseAndSave, 500); });
@@ -21630,7 +21322,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
         if (!this._config.glow_overrides[entity]) this._config.glow_overrides[entity] = {};
         const num = parseFloat(val);
         if (Number.isFinite(num)) { ensureGlowEmission(); this._config.glow_overrides[entity].direction = num; }
-        else { delete this._config.glow_overrides[entity].direction; }
+        else { delete this._config.glow_overrides[entity].direction; pruneGlowOverride(entity); }
       });
     });
     root.querySelectorAll('.entity-overrides input[data-key="glowIntensity"]').forEach(inp => {
@@ -21639,7 +21331,7 @@ class SpatialLightColorCardEditor extends HTMLElement {
         if (!this._config.glow_overrides[entity]) this._config.glow_overrides[entity] = {};
         const num = parseFloat(val);
         if (Number.isFinite(num)) { ensureGlowEmission(); this._config.glow_overrides[entity].intensity = Math.max(0, Math.min(1, num)); }
-        else { delete this._config.glow_overrides[entity].intensity; }
+        else { delete this._config.glow_overrides[entity].intensity; pruneGlowOverride(entity); }
       });
     });
 
@@ -21701,6 +21393,34 @@ class SpatialLightColorCardEditor extends HTMLElement {
   }
 
   /**
+   * The Kelvin bounds the card's setConfig reads, `{min, max}`, null where it
+   * reads none (Auto): `temperature_range` as `[min, max]` or `{min, max}`,
+   * then an explicit `temperature_min` / `temperature_max` over it. The card
+   * computes this inline, with no helper to call, so it is mirrored here
+   * line for line; `editor-fields.test.js` checks the two agree.
+   */
+  _temperatureBounds() {
+    const c = this._config || {};
+    const r = c.temperature_range;
+    let min = null;
+    let max = null;
+    if (Array.isArray(r) && r.length === 2) {
+      min = typeof r[0] === 'number' ? r[0] : parseFloat(r[0]);
+      max = typeof r[1] === 'number' ? r[1] : parseFloat(r[1]);
+    } else if (r && typeof r === 'object') {
+      min = typeof r.min === 'number' ? r.min : parseFloat(r.min);
+      max = typeof r.max === 'number' ? r.max : parseFloat(r.max);
+    }
+    if (c.temperature_min != null && !Number.isNaN(parseFloat(c.temperature_min))) {
+      min = parseFloat(c.temperature_min);
+    }
+    if (c.temperature_max != null && !Number.isNaN(parseFloat(c.temperature_max))) {
+      max = parseFloat(c.temperature_max);
+    }
+    return { min: Number.isFinite(min) ? min : null, max: Number.isFinite(max) ? max : null };
+  }
+
+  /**
    * What a glow block with NO emission key paints, as the Emission rows
    * would write it: the light field's plain pool, a round disc as wide as
    * twice `light_field.radius`, with `light_field.falloff` (the
@@ -21752,8 +21472,8 @@ class SpatialLightColorCardEditor extends HTMLElement {
    * also turns with any later change of `plan_rotation`. Unturned plans get
    * no `direction` key.
    *
-   * Limit: a percent `light_field.radius` above 200% (YAML only; the
-   * editor's Reach writes px) seeds a width the glow normalizer caps at 400%.
+   * Limit: a percent `light_field.radius` above 200% (Reach takes up to
+   * 400%, the length cap) seeds a width the glow normalizer caps at 400%.
    * Editor-only: what a card paints for any config is unchanged.
    */
   _glowPoolEmission() {
@@ -21783,6 +21503,25 @@ class SpatialLightColorCardEditor extends HTMLElement {
     set('cfgGlowDirection', pool.direction != null ? pool.direction : '');
     const csRow = root.getElementById('cfgGlowCustomShapeRow');
     if (csRow) csRow.style.display = 'none';
+  }
+
+  /**
+   * Reach (`light_field.radius`) sizes only the pool a glow block with no
+   * emission key paints. Once any is authored (`_glowPoolEmission()` null)
+   * every light takes its size from the block, and the field has no effect
+   * at all; it is disabled and says so. Re-checked from `_fireConfigChanged`,
+   * the funnel every writer ends in, because the Emission rows flip it both
+   * ways: the first edit seeds the block, and clearing its last key brings
+   * the pool back.
+   */
+  _syncReachRow() {
+    const root = this.shadowRoot;
+    const el = root && typeof root.getElementById === 'function' ? root.getElementById('cfgLfRadius') : null;
+    if (!el) return;
+    const inert = !this._glowPoolEmission();
+    el.disabled = inert;
+    const note = root.getElementById('cfgLfRadiusNote');
+    if (note) note.style.display = inert ? '' : 'none';
   }
 
   /** Set/delete a key under config.theme, pruning the object when empty. */
@@ -21941,7 +21680,7 @@ if (!window.customCards.some(c => c && c.type === 'spatial-light-color-card')) {
     name: 'Spatial Light Color Card',
     description: 'Spatial layout for lights with grouped color, brightness, and temperature controls.',
     preview: true,
-    documentationURL: 'https://github.com/Mihonarium/hass-spatial-lights-card',
+    documentationURL: 'https://github.com/maxi1134/hass-spatial-lights-card',
   });
 }
 

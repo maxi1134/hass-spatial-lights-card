@@ -121,7 +121,11 @@ function cardOf(C, cfg) {
   o.setConfig(cfg);
   return o;
 }
-const cardView = (o) => ({ config: o._config, walls: o._wallGeomVersion, panelKey: o._floatingPosKey() });
+// `canvas_height_explicit` was a normalized-config key nothing read; v1.60.0 stopped writing it,
+// so it is left out of the comparison (a baseline older than v1.60.0 still carries it).
+const DEAD_CONFIG_KEYS = ['canvas_height_explicit'];
+const liveConfig = (c) => { const o = Object.assign({}, c); for (const k of DEAD_CONFIG_KEYS) delete o[k]; return o; };
+const cardView = (o) => ({ config: liveConfig(o._config), walls: o._wallGeomVersion, panelKey: o._floatingPosKey() });
 
 // An editor with its DOM render stubbed and every emitted config captured.
 function editorOf() {
@@ -436,17 +440,23 @@ check('C5 getStubConfig carries no empty per-entity maps, and normalizes exactly
   const withEmpties = Object.assign({}, stub, Object.fromEntries(LEGACY.map((m) => [m, {}])));
   same(cardView(cardOf(Card, stub)), cardView(cardOf(Card, withEmpties)));
 });
-check('C7 a null per-light colour (YAML `color:` with nothing after it) does not crash the card\'s YAML generator, in either form', () => {
-  // _generateYAML runs on every full render (the export window it feeds can no longer
-  // open), so a throw there was a card that never drew. Every other colour reader skips null.
+check('C7 a null per-light colour (YAML `color:` with nothing after it) is read as no colour, in either form', () => {
+  // Up to v1.59.0 _generateYAML (the YAML export nothing could open) ran on every full
+  // render, so a throw there was a card that never drew; v1.60.0 deleted it. The YAML half
+  // below still runs against a build that has the generator. Every colour reader skips null.
   for (const cfg of [{ entities: [{ entity: 'light.a', color: null }, { entity: 'light.b', color: '#ff0000' }] },
     { entities: ['light.a', 'light.b'], color_overrides: { 'light.a': null, 'light.b': '#ff0000' } }]) {
     const o = cardOf(Card, deepFreeze(clone(cfg)));
-    let yaml;
-    try { yaml = o._generateYAML(); } catch (e) { throw new Error(`${JSON.stringify(cfg)}: _generateYAML threw ${e.message}`); }
-    const block = (yaml.split('\ncolor_overrides:\n')[1] || '').split(/\n(?! )/)[0];
-    same(block, '  light.b: "#ff0000"', `${JSON.stringify(cfg)}: unexpected colour block`);
-    same([o._resolveEntityColor('light.a', true, {}), o._explicitOffColor('light.a')], ['#ffa500', null]);
+    if (typeof o._generateYAML === 'function') {
+      let yaml;
+      try { yaml = o._generateYAML(); } catch (e) { throw new Error(`${JSON.stringify(cfg)}: _generateYAML threw ${e.message}`); }
+      const block = (yaml.split('\ncolor_overrides:\n')[1] || '').split(/\n(?! )/)[0];
+      same(block, '  light.b: "#ff0000"', `${JSON.stringify(cfg)}: unexpected colour block`);
+    }
+    // "No colour" is whatever this build paints a light with none (orange up to v1.59.0, white
+    // since v1.60.0; colorless-lights.test.js pins which), read off a card with no colour at all.
+    const none = cardOf(Card, deepFreeze({ entities: ['light.a'] }))._resolveEntityColor('light.a', true, {});
+    same([o._resolveEntityColor('light.a', true, {}), o._explicitOffColor('light.a')], [none, null]);
   }
 });
 if (Base) {
