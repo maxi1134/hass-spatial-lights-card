@@ -1,0 +1,202 @@
+<!doctype html><html><head><meta charset="utf-8"><title>default_selection harness</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<!--
+  default_selection (CLAUDE.md §4b) in a real browser. Synthetic ids and generic names only.
+  ?src=<card.js> (default ../hass-spatial-lights-card.js). Driven by default-selection-drive.mjs over CDP; every probe is
+  a window.* function returning plain JSON.
+  The plan: 2:1, four rooms cut by full-height walls.
+    A (x 5-30)  kitchen x3 + nook          caption "Kitchen"
+    B (30-55)   den lamp + a door sensor   caption "Den Room"
+    C (55-75)   loft x2 + study + exempt   caption "Loft + Study Corner"
+    D (75-95)   pantry, area kitchen       caption "Kitchen"
+-->
+<style>body{margin:0;background:#111;color:#ddd;font:12px system-ui}#host{width:900px}</style>
+</head><body><div id="host"></div>
+<script>
+// rAF as a 16 ms timer, as the other harness pages do: a hidden or headless page throttles frames.
+window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 16);
+window.cancelAnimationFrame = (id) => clearTimeout(id);
+// Count every listener add/remove on every target, for the no-option parity probe.
+const LISTEN = { add: 0, remove: 0, byType: {} };
+const addL = EventTarget.prototype.addEventListener, remL = EventTarget.prototype.removeEventListener;
+EventTarget.prototype.addEventListener = function (t, f, o) { LISTEN.add++; LISTEN.byType[t] = (LISTEN.byType[t] || 0) + 1; return addL.call(this, t, f, o); };
+EventTarget.prototype.removeEventListener = function (t, f, o) { LISTEN.remove++; LISTEN.byType[t] = (LISTEN.byType[t] || 0) - 1; return remL.call(this, t, f, o); };
+window.listenReset = () => { LISTEN.add = 0; LISTEN.remove = 0; LISTEN.byType = {}; return 1; };
+window.listenRead = () => JSON.parse(JSON.stringify(LISTEN));
+
+class HaIcon extends HTMLElement {} customElements.define('ha-icon', HaIcon);
+class HaCard extends HTMLElement {} customElements.define('ha-card', HaCard);
+class HaSwitch extends HTMLElement { get checked() { return !!this._c; } set checked(v) { this._c = !!v; } }
+customElements.define('ha-switch', HaSwitch);
+const deepFreeze = (o) => { if (o && typeof o === 'object' && !Object.isFrozen(o)) { Object.freeze(o); Object.values(o).forEach(deepFreeze); } return o; };
+const tick = (ms) => new Promise((r) => setTimeout(r, ms || 60));
+
+const WALLS = [
+  { x1: 5, y1: 5, x2: 95, y2: 5 }, { x1: 95, y1: 5, x2: 95, y2: 95 },
+  { x1: 95, y1: 95, x2: 5, y2: 95 }, { x1: 5, y1: 95, x2: 5, y2: 5 },
+  { x1: 30, y1: 5, x2: 30, y2: 95 }, { x1: 55, y1: 5, x2: 55, y2: 95 }, { x1: 75, y1: 5, x2: 75, y2: 95 },
+];
+const POS = {
+  'light.kitchen_main': { x: 12, y: 25 }, 'light.kitchen_strip': { x: 24, y: 25 },
+  'light.kitchen_spot': { x: 12, y: 75 }, 'light.nook_lamp': { x: 24, y: 75 },
+  'light.den_lamp': { x: 42, y: 50 }, 'binary_sensor.den_door': { x: 42, y: 80 },
+  'light.loft_lamp': { x: 60, y: 30 }, 'light.loft_ceiling': { x: 70, y: 30 },
+  'light.study_desk': { x: 65, y: 55 }, 'light.uv_lamp': { x: 65, y: 80 },
+  'light.pantry_light': { x: 85, y: 50 },
+};
+const IDS = Object.keys(POS);
+const AREA_OF = {
+  'light.kitchen_main': 'kitchen', 'light.kitchen_strip': null, 'light.kitchen_spot': 'kitchen',
+  'light.nook_lamp': 'nook', 'light.den_lamp': 'den', 'binary_sensor.den_door': 'den',
+  'light.loft_lamp': 'loft', 'light.loft_ceiling': 'loft', 'light.study_desk': 'study',
+  'light.uv_lamp': 'loft', 'light.pantry_light': 'kitchen',
+};
+const AREAS = {
+  kitchen: { area_id: 'kitchen', name: 'Kitchen', aliases: [] },
+  den: { area_id: 'den', name: 'Den Room', aliases: ['snug'] },
+  loft: { area_id: 'loft', name: 'Loft', aliases: [] },
+  study: { area_id: 'study', name: 'Study Corner', aliases: [] },
+  nook: { area_id: 'nook', name: 'Breakfast Nook', aliases: [] },
+};
+const DEVICES = {
+  dev_strip: { id: 'dev_strip', manufacturer: 'Acme', model: 'Strip', name: 'Strip controller', area_id: 'kitchen' },
+  dev_a: { id: 'dev_a', manufacturer: 'kiosk_satellite', model: 'bluetooth_proxy', name: 'Panel Alpha', name_by_user: null, area_id: 'den', configuration_url: 'http://10.0.0.21:2324' },
+  dev_decoy: { id: 'dev_decoy', manufacturer: 'Kiosk Satellite', model: 'Kiosk Satellite', name: 'Panel Alpha', area_id: 'loft' },
+};
+const ENTITIES = {};
+for (const id of IDS) ENTITIES[id] = { entity_id: id, area_id: AREA_OF[id], device_id: id === 'light.kitchen_strip' ? 'dev_strip' : null };
+const RGB = { supported_color_modes: ['rgb', 'color_temp'], color_mode: 'rgb', brightness: 200, rgb_color: [255, 170, 80], min_color_temp_kelvin: 2000, max_color_temp_kelvin: 6500, color_temp_kelvin: 3000 };
+const statesOf = (n) => {
+  const s = {};
+  for (const id of IDS) s[id] = id.startsWith('binary_sensor.')
+    ? { entity_id: id, state: 'off', attributes: { friendly_name: id.split('.')[1] } }
+    : { entity_id: id, state: 'on', attributes: Object.assign({ friendly_name: id.split('.')[1] }, RGB, { brightness: 100 + (n || 0) % 100 }) };
+  return s;
+};
+
+const SUBS = [];
+window.SUBS = SUBS;
+let card = null, hass = null;
+function makeHass() {
+  return {
+    states: statesOf(0), entities: ENTITIES, devices: DEVICES, areas: AREAS,
+    user: { id: 'u1', name: 'Test User', is_admin: true }, themes: {}, language: 'en',
+    callService: () => Promise.resolve(), callWS: () => Promise.resolve([]),
+    connection: {
+      subscribeMessage: (cb, msg) => {
+        const s = { cb, msg: JSON.parse(JSON.stringify(msg)), unsubbed: false };
+        SUBS.push(s);
+        return Promise.resolve(() => { s.unsubbed = true; return Promise.resolve(); });
+      },
+      subscribeEvents: () => Promise.resolve(() => {}),
+    },
+  };
+}
+const PLAN = {
+  type: 'custom:spatial-light-color-card', entities: IDS, positions: POS, aspect_ratio: '2:1',
+  glow_walls: WALLS, room_tap: true, controls_below: false, show_entity_icons: true,
+  group_exempt_overrides: { 'light.uv_lamp': true },
+};
+const Card = () => customElements.get('spatial-light-color-card');
+window.mount = async function (over, opts) {
+  opts = opts || {};
+  try { localStorage.clear(); } catch (_) {}
+  SUBS.length = 0;
+  const C = Card();
+  if (C._kioskProbe !== undefined) C._kioskProbe = null;
+  if (opts.idleMin != null && 'DEFAULT_SELECTION_IDLE_MIN' in C) C.DEFAULT_SELECTION_IDLE_MIN = opts.idleMin;
+  if (opts.kiosk) window.kioskSatellite = { platform: 'kiosksatellite', version: '2.0.0', os: 'android', getDeviceInfo: () => Promise.resolve(opts.kiosk) };
+  else delete window.kioskSatellite;
+  const host = document.getElementById('host');
+  host.innerHTML = '';
+  card = document.createElement('spatial-light-color-card');
+  card.setConfig(deepFreeze(Object.assign({}, PLAN, over || {})));
+  hass = makeHass();
+  card.hass = hass;
+  host.appendChild(card);
+  await tick(opts.wait == null ? 900 : opts.wait);
+  window.card = card;
+  return { build: C.BUILD };
+};
+// HA moving / leaving / coming back to the view
+window.detach = () => { card.remove(); return 1; };
+// A navigation: HA's navigate() pushes the new address BEFORE the old view comes off the page.
+const HOME = location.pathname + location.search;
+window.leaveView = () => { history.pushState(null, '', '/.harness/another-view' + location.search); card.remove(); return 1; };
+window.backToView = () => { history.pushState(null, '', HOME); document.getElementById('host').appendChild(card); return view(); };
+window.attachNow = () => { document.getElementById('host').appendChild(card); return view(); };
+window.moveSameTask = () => { const h = document.getElementById('host'); card.remove(); h.appendChild(card); return sel(); };
+window.stateChurn = async (n) => { for (let i = 1; i <= n; i++) { card.hass = Object.assign({}, hass, { states: statesOf(i) }); await tick(5); } return SUBS.length; };
+window.push = (result, i) => { const live = SUBS.filter((s) => !s.unsubbed); const s = i == null ? live[live.length - 1] : SUBS[i]; s.cb({ result, listeners: {} }); return SUBS.length; };
+window.subs = () => SUBS.map((s) => ({ msg: s.msg, unsubbed: s.unsubbed }));
+
+window.sel = () => [...card._selectedLights].sort();
+window.canvasRect = () => { const b = card.shadowRoot.getElementById('canvas').getBoundingClientRect(); return { l: b.left, t: b.top, w: b.width, h: b.height }; };
+window.planPoint = (x, y) => { const r = canvasRect(); return { x: r.l + r.w * x / 100, y: r.t + r.h * y / 100 }; };
+const inter = (a, b) => Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left)) * Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+window.view = function () {
+  const r = card.shadowRoot;
+  const layer = r.getElementById('roomLayer');
+  const covered = layer ? [...layer.querySelectorAll('g.room.covered')] : [];
+  const cf = r.querySelector('.controls-floating');
+  const cap = r.querySelector('.cf-room');
+  const pr = cf ? cf.getBoundingClientRect() : null;
+  let overlap = 0;
+  const rooms = covered.map((g) => { const b = g.getBoundingClientRect(); if (pr) overlap += inter(pr, b); return { id: g.getAttribute('data-room'), w: Math.round(b.width), h: Math.round(b.height) }; });
+  const markerOverlap = pr ? sel().reduce((n, id) => { const el = r.querySelector(`.light[data-entity="${CSS.escape(id)}"]`); return n + (el ? inter(pr, el.getBoundingClientRect()) : 0); }, 0) : 0;
+  return {
+    sel: sel(), covered: rooms.map((x) => x.id).sort(), rooms,
+    panel: cf ? { visible: cf.classList.contains('visible'), auto: cf.classList.contains('auto-placed'), x: cf.style.getPropertyValue('--cf-x'), y: cf.style.getPropertyValue('--cf-y'),
+      opacity: +getComputedStyle(cf).opacity, roomOverlapPx2: Math.round(overlap), markerOverlapPx2: Math.round(markerOverlap) } : null,
+    caption: cap ? cap.textContent.trim() : null,
+    announced: (r.querySelector('.sr-announcer') || {}).textContent || '',
+    lastRoomTap: card._lastRoomTap ? { id: card._lastRoomTap.id, key: card._lastRoomTap.key } : null,
+  };
+};
+window.markup = () => card.shadowRoot.innerHTML;
+// A point on a room's FLOOR that a real click reaches: inside the room's x band, clear of every
+// marker, and not under the floating panel (which sits beside whatever is selected).
+const ROOM_X = { kitchen: [5, 30], den: [30, 55], loft: [55, 75], pantry: [75, 95] };
+window.floorPoint = (name) => {
+  const [x1, x2] = ROOM_X[name];
+  const r = card.shadowRoot, cf = r.querySelector('.controls-floating');
+  const markers = [...r.querySelectorAll('.light')].map((el) => el.getBoundingClientRect());
+  for (let y = 12; y <= 88; y += 4) for (let x = x1 + 3; x <= x2 - 3; x += 2) {
+    const p = planPoint(x, y);
+    if (markers.some((b) => p.x > b.left - 14 && p.x < b.right + 14 && p.y > b.top - 14 && p.y < b.bottom + 14)) continue;
+    const hit = r.elementFromPoint(p.x, p.y);
+    if (!hit || (cf && cf.contains(hit))) continue;
+    return p;
+  }
+  return null;
+};
+window.vars = () => { const s = SUBS[SUBS.length - 1]; return s ? s.msg.variables : null; };
+// The editor's two rows, driven for real.
+window.editorRows = async function (cfg) {
+  const ed = document.createElement('spatial-light-color-card-editor');
+  const out = [];
+  ed.addEventListener('config-changed', (e) => out.push(e.detail.config));
+  ed.setConfig(deepFreeze(Object.assign({}, PLAN, cfg || {})));
+  ed.hass = makeHass();
+  document.body.appendChild(ed);
+  await tick(500);
+  const r = ed.shadowRoot;
+  const f = r.getElementById('cfgDefaultSelection'), g = r.getElementById('cfgDefaultSelectionIdle');
+  const res = { field: !!f, idle: !!g, shown: f && f.value, shownIdle: g && g.value };
+  if (f) { f.value = '{{ kiosk_area }}'; f.dispatchEvent(new Event('change', { bubbles: true })); }
+  if (g) { g.value = '2'; g.dispatchEvent(new Event('change', { bubbles: true })); }
+  await tick(100);
+  const last = out[out.length - 1] || {};
+  res.wrote = { default_selection: last.default_selection, default_selection_idle: last.default_selection_idle };
+  if (f) { f.value = ''; f.dispatchEvent(new Event('change', { bubbles: true })); }
+  if (g) { g.value = ''; g.dispatchEvent(new Event('change', { bubbles: true })); }
+  await tick(100);
+  const after = out[out.length - 1] || {};
+  res.cleared = { hasSel: 'default_selection' in after, hasIdle: 'default_selection_idle' in after };
+  res.events = out.length;
+  ed.remove();
+  return res;
+};
+</script>
+<script>const src = new URLSearchParams(location.search).get('src') || '../hass-spatial-lights-card.js'; document.write('<script src="' + src + '?v=' + Date.now() + '"><\/script>');</script>
+</body></html>

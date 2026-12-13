@@ -81,6 +81,7 @@ it, and an open door lets it through.
 | **[Colour bars](#colour-bars)** | The colour wheel is replaced by four bars: a vertical brightness bar beside colour, saturation and temperature. Easier to aim than a 128px circle. |
 | **[Only the bars that apply](#only-the-controls-a-light-actually-has)** | A bulb that only does white does not get a hue bar, and one that only switches gets an Off &#124; On control instead. |
 | **[Tap a room](#tap-a-room-to-select-it)** | Tap the floor of a room to select every light in it, hold to add a second room. Rooms come from the walls you already drew. |
+| **[Opens on its own room](#a-wall-tablet-that-opens-on-its-own-room)** | A wall tablet opens the map with its own room already selected, and goes back to it when nobody has touched it for a while. One template serves every tablet. |
 | **[Lasso selection](#lasso-draw-any-shape-you-like)** | Draw a freehand outline instead of a rectangle, and hold to borrow the other shape for one drag. |
 | **[Draggable controls](#overlaid-controls-that-get-out-of-the-way)** | Overlaid controls can be dragged anywhere on the plan, follow the group you select, and shrink to fit the plan rather than scrolling. |
 | **[Script buttons](#script-buttons)** | Run any script, scene or service against the lights you have selected, from a button in the controls. |
@@ -1047,8 +1048,10 @@ It stays completely controllable, as long as you aim at it directly:
 - **long-press it** &mdash; adds it to the group you already have;
 - **Shift/Ctrl/Cmd-click** or **Enter** &mdash; toggles its membership.
 
-Naming it explicitly always wins too. Set it as `default_entity`, or list it in an
-effect preset's own lights, and it gets targeted normally.
+Naming it explicitly always wins too. Set it as `default_entity`, list it in an
+effect preset's own lights, or name it in a
+[`default_selection`](#a-wall-tablet-that-opens-on-its-own-room), and it gets targeted
+normally.
 
 ```yaml
 entities:
@@ -1071,6 +1074,133 @@ group, tap empty canvas or hit Escape.
 
 To reach more-info while a selection is live, clear the selection first &mdash; or just
 right-click, which opens more-info on a desktop no matter what is selected.
+
+### A wall tablet that opens on its own room
+
+I have a tablet on the wall in most rooms, and they all show the same light map.
+Whoever walks up to the kitchen tablet wants the kitchen lights nine times out of ten,
+so making them tap the kitchen first was one tap too many. Now each tablet opens the
+map with its own room already selected.
+
+```yaml
+room_tap: true
+default_selection: "{{ kiosk_area }}"
+default_selection_idle: 120   # optional: back to its room after 2 minutes untouched
+```
+
+That is one card for every tablet. `kiosk_area` is the tablet's own area in Home
+Assistant, so the kitchen tablet opens on the kitchen and the office tablet on the
+office. It needs the [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellite)
+app on the tablet; [setting it up](#setting-up-a-kiosk-satellite-tablet) is three
+steps.
+
+**It selects exactly what a tap on the room selects.** Same lights, same outline, the
+room's name in the controls, and (with overlaid controls) the panel placed beside the
+room, not on it. When your plan image gives the card its shape, the default waits for
+that image to load, so it picks the room as it is drawn on the finished plan.
+The room is the one named after that area (names come from your
+[areas](#tap-a-room-to-select-it)). With `room_tap` off, or when no drawn room is named
+after that area, you get the area's lights on the plan instead (a light's own area,
+else its device's), less the ones
+[not affected by group selection](#not-affected-by-group-selection).
+
+**When it applies:**
+
+- **Whenever the map opens:** a page load, the card first showing up, and every time
+  you navigate back to its view. Home Assistant shuffling cards around in a dashboard
+  does not count, so that never throws away what you picked. (A card that leaves the
+  page for 10 seconds or more without you going anywhere, say a conditional card shown
+  again, counts as opening too.)
+- **When the tablet wakes:** inside Kiosk Satellite, the screensaver ending or the
+  screen coming back on counts as opening the map. If the map *is* the tablet's home
+  view, nothing else would tell the card.
+- **After `default_selection_idle` seconds with nobody touching the card,** so a
+  shared tablet drifts back to its room. It is `0` (never) unless you set it, and
+  anything else is clamped to 5&ndash;86400. A press, a scroll or a key on the card
+  starts the count again, and it never pulls the selection out from under a finger
+  that is still down. It goes back once, then waits for the next person.
+
+**It never fights you.** If the template's answer changes (you moved the tablet to
+another area, say), the card follows it, but only while nobody has changed the
+selection since the default was last put in place. Pick something else and your
+choice stays until the next time the map opens or the idle time runs out. The same
+goes for a page that is still loading: tap a room before the default is ready, and
+yours wins. And on a computer, a default nobody has touched leaves your keyboard alone:
+Ctrl+A and Escape elsewhere on the dashboard work as they always did, until you click
+into the map.
+
+**Plain values work too.** One tablet, one room, no template needed:
+
+```yaml
+default_selection: kitchen        # an area, by its id or its name, in any case
+```
+
+Or a list, areas and lights mixed:
+
+```yaml
+default_selection:
+  - kitchen
+  - light.office_lamp
+```
+
+A comma list in one string (`kitchen, light.office_lamp`) is the same thing. A light
+has to be on the plan, and it is selected even if it is
+[not affected by group selection](#not-affected-by-group-selection), because naming a
+light is pointing at it. An area is matched by its exact id first, then its exact
+name, then the name in any case, so `Office` is the area called Office even if another
+area's id happens to be `office`.
+
+**The template** is rendered by Home Assistant, like a Markdown card's, with these
+variables passed in:
+
+| Variable | What it holds |
+|---|---|
+| `kiosk_area` | the Kiosk Satellite tablet's area id in Home Assistant |
+| `kiosk_area_name` | that area's name |
+| `kiosk_name` | the tablet's **Device name** in Kiosk Satellite |
+| `kiosk_device_id` | the tablet's device id in Home Assistant |
+| `kiosk` | `true` inside the Kiosk Satellite app |
+| `user` / `user_id` | the name and id of the user the dashboard is logged in as |
+| `query` | the page URL's query parameters, e.g. `query.room` |
+
+They are always there. Outside Kiosk Satellite (a desktop browser, the Home Assistant
+app on a phone) the kiosk ones are empty, and an empty answer leaves the selection
+alone. So give the template a fallback if you want one:
+
+```yaml
+default_selection: "{{ kiosk_area or 'kitchen' }}"
+```
+
+A tablet with no area of its own can be handled in the template too:
+
+```yaml
+default_selection: "{% if kiosk_name == 'Garage Tablet' %}garage{% else %}{{ kiosk_area }}{% endif %}"
+```
+
+#### Setting up a Kiosk Satellite tablet
+
+The app puts a small `window.kioskSatellite` object on the page it shows. It exists
+only inside the Kiosk Satellite app, not in a desktop browser and not in the Home
+Assistant companion app. The card asks it for the tablet's **Device name**, finds the
+device Home Assistant made for that tablet, and reads the device's area. So on each
+tablet:
+
+1. **Give it a Device name of its own** in Kiosk Satellite (Settings &rarr; Device). It
+   has to be unique among your kiosks, because that name is how the card finds the
+   tablet. Left empty, the tablet has no identity and the kiosk variables stay empty.
+2. **Turn on ESPHome** (Settings &rarr; ESPHome &rarr; **Enable ESPHome**) and add the
+   device in Home Assistant when it is discovered, if you have not already.
+3. **Give that device an area** in Home Assistant: open the device, click the pencil
+   and pick its **Area**. Then reload the page on the tablet.
+
+Voila! The tablet opens the map on its own room. Renaming the device in Home Assistant
+is fine; it still matches. If two tablets ever end up with the same Device name, turn
+on **Remote management** with a password, and **Use HTTPS** off, on them (Settings
+&rarr; Device &rarr; Remote Administration), and the card tells them apart by IP
+address.
+
+In the editor it is **Interaction &rarr; Default Selection** and **Return to Default
+After**, right under **Tap a Room to Select It**. Leave both empty to keep it off.
 
 ---
 
@@ -1285,6 +1415,8 @@ rest) are not in this fork.
 | `room_tap` | bool | `false` | Tap the floor of a room to select its lights; hold it to add the room. See [Tap a room](#tap-a-room-to-select-it). |
 | `room_dividers` | list | `[]` | Walls that only exist for rooms, to split an open-plan space. Same forms as `glow_walls`; they cast no shadow and are never drawn. Draw them in the full-size editor's **Dividers** mode. |
 | `room_auto_doorways` | bool | `true` | Bridge doorway-sized gaps between facing wall ends when working out rooms. |
+| `default_selection` | string/list | none | What is selected when the map opens: an area (id or name), a light, a comma list or a YAML list of those, or a Home Assistant template that renders to one (variables such as `kiosk_area`). With `room_tap` an area selects its room exactly as a tap does. See [A wall tablet that opens on its own room](#a-wall-tablet-that-opens-on-its-own-room). |
+| `default_selection_idle` | number | `0` | Seconds with nobody touching the card before the selection goes back to `default_selection`. `0` never goes back; anything else is clamped to 5&ndash;86400. |
 
 And these extend or change options the original card already had:
 

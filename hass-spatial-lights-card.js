@@ -16,7 +16,7 @@ class SpatialLightColorCard extends HTMLElement {
    * console on load, because "is the browser serving a cached copy?" is
    * otherwise unanswerable and wastes a debugging round trip every time.
    */
-  static BUILD = 'v1.60.0 (fork-maxi1134)';
+  static BUILD = 'v1.61.0 (fork-maxi1134)';
   // Accepted values for background_image.rendering (CSS image-rendering).
   static IMAGE_RENDERING_MODES = ['auto', 'smooth', 'high-quality', 'crisp-edges', 'pixelated'];
 
@@ -1145,6 +1145,14 @@ class SpatialLightColorCard extends HTMLElement {
     this._zigbeeGroupsLoaded = false;
     this._zigbeeGroupsUnsub = null;       // entity_registry_updated unsubscribe
     this._zigbeeGroupsRefreshTimer = null;
+
+    /**
+     * `default_selection` state (§4b), created by setConfig only when the
+     * option is set. A card without it never builds one, so it carries no
+     * subscription, timer, listener or DOM for the feature: every hook below
+     * starts with `if (this._ds)`.
+     */
+    this._ds = null;
   }
 
   /**
@@ -1320,6 +1328,10 @@ class SpatialLightColorCard extends HTMLElement {
     if (!config.entities || !Array.isArray(config.entities)) {
       throw new Error('You must specify entities as an array');
     }
+    // What the previous config asked of `default_selection` (§4b): only a
+    // change re-applies it.
+    const prevDefault = this._config ? this._config.default_selection : undefined;
+    const prevIdle = this._config ? this._config.default_selection_idle : undefined;
 
     const normalizedPositions = {};
     if (config.positions && typeof config.positions === 'object') {
@@ -1445,6 +1457,13 @@ class SpatialLightColorCard extends HTMLElement {
       label_overrides: config.label_overrides || {},
       always_show_controls: config.always_show_controls || false,
       default_entity: config.default_entity || null,
+      // What is selected when the map opens (§4b): an area (id or name), one
+      // or more light ids, or a template Home Assistant renders to one of
+      // those. Null, the default, is off: no subscription, timer or listener.
+      default_selection: SpatialLightColorCard.normalizeDefaultSelection(config.default_selection),
+      // Seconds with nobody touching the card before the selection goes back
+      // to the default. 0, the default, never goes back.
+      default_selection_idle: SpatialLightColorCard.normalizeSelectionIdle(config.default_selection_idle),
       controls_below: config.controls_below !== false,
       show_entity_icons: config.show_entity_icons !== false,
       // On/off toggle for the controlled lights, left of the sliders
@@ -1609,6 +1628,10 @@ class SpatialLightColorCard extends HTMLElement {
     this._canvasElementCache = null;
     this._alSwitchCache = null;
     this._alSwitchId = null;
+
+    // default_selection (§4b): builds, updates or tears down its state. A card
+    // that never sets it never builds any.
+    this._dsConfigure(prevDefault, prevIdle);
 
     // Re-render if hass is already available (config changed after first render)
     if (this._hass) {
@@ -3134,6 +3157,8 @@ class SpatialLightColorCard extends HTMLElement {
    * its own frame (e.g. the aspect ratio landing after an image loads).
    */
   _onCanvasGeometryChanged() {
+    // A default selection waiting for the plan's shape (§4b) can resolve now.
+    if (this._ds) this._dsKick();
     this._repositionLabels && this._repositionLabels();
     // The canvas box just changed, so everything measured against the old one
     // is stale: the field's backing store carries an inline CSS size from the
@@ -3227,6 +3252,9 @@ class SpatialLightColorCard extends HTMLElement {
     if (this._holdHassWhileUnseen(hass)) return;
     const prev = this._hass;
     this._hass = hass;
+    // default_selection (§4b): four identity compares, and only on a card that
+    // sets it. Never reads hass.states.
+    if (this._ds) this._dsOnHass();
     if (!prev) {
       this._renderAll();
       this._initZigbeeGroupTracking();
@@ -4628,6 +4656,8 @@ class SpatialLightColorCard extends HTMLElement {
     };
     requestAnimationFrame(recoveryTick);
     this._subscribeTemplates();
+    // A default selection held back by a mode or a missing DOM (§4b).
+    if (this._ds) this._dsKick();
   }
 
   /**
@@ -4685,6 +4715,9 @@ class SpatialLightColorCard extends HTMLElement {
       // so they are re-cut BEFORE the panel is placed against them.
       this._syncRooms();
       this._placeFloatingControls();
+      // The first real box is what a default selection waiting on the plan's
+      // shape needs (§4b).
+      if (this._ds) this._dsKick();
       // This observer's first notification, for the very box a full repaint
       // has already painted (see _noteCanvasRepaint): the field is current,
       // and redoing it was a second full field draw on every
@@ -4862,6 +4895,7 @@ class SpatialLightColorCard extends HTMLElement {
     this._placeFloatingControls();
     this._requestLightFieldDraw();
     this._requestWallEditorDraw();
+    if (this._ds) this._dsKick();
   }
 
   /**
@@ -8028,6 +8062,9 @@ class SpatialLightColorCard extends HTMLElement {
           // move it to another raster backend.
           this._fieldGen = (this._fieldGen || 0) + 1;
           this._requestLightFieldDraw();
+          // An idle return that came due while the page was hidden, where
+          // timers are throttled (§4b). Showing the page is not an open.
+          if (this._ds) this._dsIdleCheck();
         }
       };
       document.addEventListener('visibilitychange', this._boundVisibilityChange);
@@ -8087,6 +8124,10 @@ class SpatialLightColorCard extends HTMLElement {
     //    The updates `set hass` held while the card was off the page go in
     //    first (_holdHassWhileUnseen), so this repaint paints them.
     this._releaseHeldHass();
+    // The map opened (§4b): the default selection, applied here, before the
+    // repaint, when everything it needs is already at hand -- a re-attach --
+    // so no frame shows the selection the card was left with.
+    if (this._ds) this._dsOnConnect();
     this._repaintCanvasLayers();
 
     // 4. The grid class, which the detached render could not decide.
@@ -8254,6 +8295,9 @@ class SpatialLightColorCard extends HTMLElement {
 
     // Clean up canvas element state
     this._unsubscribeTemplates();
+    // default_selection (§4b): its subscription, timers and listeners. The
+    // last rendered result is kept, so a re-attach can apply it at once.
+    if (this._ds) this._dsOnDisconnect();
     this._pendingElementTap = null;
     this._elementLongPressTriggered = false;
     if (this._elementLongPressTimer) {
@@ -8712,7 +8756,12 @@ class SpatialLightColorCard extends HTMLElement {
 
     // Undo/Redo — only when card is focused (or has selection), to avoid
     // hijacking these chords across the rest of the dashboard.
-    const cardEngaged = isOurCard || this._selectedLights.size > 0 || this._editPositionsMode;
+    // A selection `default_selection` made and nobody has changed since is
+    // not one the user holds (§4b): it is there from the moment the map opens,
+    // so counting it took Ctrl+A, Escape and Ctrl+Z from the whole dashboard.
+    // Without the option this is `size > 0`, exactly as before.
+    const ownSelection = this._selectedLights.size > 0 && !(this._ds && this._dsOwnsSelection());
+    const cardEngaged = isOurCard || ownSelection || this._editPositionsMode;
     if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) {
       if (!cardEngaged) return;
       e.preventDefault();
@@ -8734,8 +8783,10 @@ class SpatialLightColorCard extends HTMLElement {
     if (e.key === 'Escape') {
       // Only intercept Escape if there's something for us to close/clear,
       // otherwise let Escape behave normally for the rest of the dashboard.
-      if (!cardEngaged && this._selectedLights.size === 0 && !this._moreInfoOpen) return;
+      if (!cardEngaged && !ownSelection && !this._moreInfoOpen) return;
       this._selectedLights.clear();
+      // A key that changed the selection is a hand on the card (§4b).
+      if (this._ds) this._dsActivity();
       if (this._moreInfoOpen) {
         this.dispatchEvent(new CustomEvent('hass-more-info', {
           detail: { entityId: null },
@@ -8763,6 +8814,7 @@ class SpatialLightColorCard extends HTMLElement {
           this._selectedLights.add(ent);
         }
       });
+      if (this._ds) this._dsActivity();
       this.updateLights();
     }
 
@@ -9883,6 +9935,7 @@ class SpatialLightColorCard extends HTMLElement {
       const memo = c.geom._members || (c.geom._members = new Map());
       const members = S._roomMemo(memo, JSON.stringify(lights), 4, () => S.roomMembership(c.geom, lights));
       c.memberKey = mkey;
+      const hadModel = !!c.model;
       c.model = {
         geom: c.geom,
         rooms: members.rooms,
@@ -9891,6 +9944,9 @@ class SpatialLightColorCard extends HTMLElement {
         byId: new Map(members.rooms.map((r) => [r.id, r])),
         outlines: null,
       };
+      // The rooms were cut again: a default nobody has touched follows the
+      // new cut, so it still equals a tap (§4b).
+      if (hadModel && this._ds) this._dsRoomsChanged();
     }
     return c.model;
   }
@@ -9953,15 +10009,41 @@ class SpatialLightColorCard extends HTMLElement {
     return id ? model.byId.get(id) || null : null;
   }
 
-  /** A light's Home Assistant area name: its own area, else its device's. */
-  _entityAreaName(id) {
+  /** A light's Home Assistant area id: its own area, else its device's. */
+  _entityAreaId(id) {
     const h = this._hass;
     if (!h) return null;
     const ent = h.entities && h.entities[id];
     let areaId = ent && ent.area_id;
     if (!areaId && ent && ent.device_id && h.devices && h.devices[ent.device_id]) areaId = h.devices[ent.device_id].area_id;
+    return areaId || null;
+  }
+
+  /** A light's Home Assistant area name: its own area, else its device's. */
+  _entityAreaName(id) {
+    const h = this._hass;
+    if (!h) return null;
+    const areaId = this._entityAreaId(id);
     const area = areaId && h.areas && h.areas[areaId];
     return area && area.name ? area.name : null;
+  }
+
+  /**
+   * The areas of a room's lights, by AREA ID, commonest first: the counting
+   * `_roomName` does, with the same order for ties (the area whose light comes
+   * first in the room), so "the room named after this area" means what the
+   * caption shows. `total` counts the lights that have an area, and like the
+   * caption only an area the registry still has, with a name, counts.
+   */
+  _roomAreaRanking(room) {
+    const counts = new Map();
+    const areas = (this._hass && this._hass.areas) || {};
+    for (const id of room.selectable) {
+      const a = this._entityAreaId(id);
+      if (a && areas[a] && areas[a].name) counts.set(a, (counts.get(a) || 0) + 1);
+    }
+    const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    return { ranked, total: ranked.reduce((t, e) => t + e[1], 0) };
   }
 
   /**
@@ -10652,6 +10734,936 @@ class SpatialLightColorCard extends HTMLElement {
         .room .room-core, .room .room-dash { stroke: Highlight; }
         .room-halo-layer { display: none; }
       }`;
+  }
+
+  /** ---------- Default selection: what the map opens on (§4b) ---------- */
+
+  /**
+   * The shortest and longest `default_selection_idle`, in seconds. The minimum
+   * is a static so a harness can lower it; a value under it is raised to it.
+   */
+  static DEFAULT_SELECTION_IDLE_MIN = 5;
+  static DEFAULT_SELECTION_IDLE_MAX = 86400;
+  /**
+   * A re-attach is the map OPENING when the page's address changed while the
+   * card was off it -- the view was left and navigated back to: HA's
+   * `navigate()` and the browser's back button change the URL before the old
+   * view comes off the page -- or when the card was off it this long (a
+   * conditional card shown again, anything that does not navigate). Any
+   * other detach is HA MOVING the card and keeps what the user selected: a
+   * sections rebuild is a disconnect and a connect in one task (§8f), but a
+   * masonry re-layout (a column-count change, edit mode) re-inserts its cards
+   * one by one across awaits, so a card late in a slow view can be off the
+   * page for more than a second without anyone navigating.
+   */
+  static DEFAULT_SELECTION_REOPEN_MS = 10000;
+  /** The shortest Kiosk Satellite sleep whose end counts as an open; a
+   *  shorter one is a blink. */
+  static KIOSK_WAKE_MIN_MS = 1000;
+  /**
+   * How long the Kiosk Satellite identity lookup may take before a template
+   * that uses it renders without it. A late answer still renews it.
+   */
+  static KIOSK_PROBE_TIMEOUT_MS = 2000;
+  /** The page's one Kiosk Satellite identity lookup, shared by every card. */
+  static _kioskProbe = null;
+
+  /** A Home Assistant template rather than a plain value. */
+  static isTemplateString(v) {
+    return typeof v === 'string' && /\{\{|\{%|\{#/.test(v);
+  }
+
+  /**
+   * `default_selection` as written: a string (a template, or areas and light
+   * ids, comma separated), a number (an area id), or a list of those. Null is
+   * off.
+   */
+  static normalizeDefaultSelection(v) {
+    if (typeof v === 'number') return Number.isFinite(v) ? String(v) : null;
+    if (typeof v === 'string') return v.trim() || null;
+    if (Array.isArray(v)) {
+      const list = v
+        .filter((x) => typeof x === 'string' || (typeof x === 'number' && Number.isFinite(x)))
+        .map((x) => String(x).trim())
+        .filter(Boolean);
+      return list.length ? list : null;
+    }
+    return null;
+  }
+
+  /** `default_selection_idle` in seconds: 0 (never return) unless a positive
+   *  number, then clamped to [IDLE_MIN, IDLE_MAX]. */
+  static normalizeSelectionIdle(v) {
+    const S = SpatialLightColorCard;
+    const n = typeof v === 'number' ? v : (typeof v === 'string' ? parseFloat(v) : NaN);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.min(S.DEFAULT_SELECTION_IDLE_MAX, Math.max(S.DEFAULT_SELECTION_IDLE_MIN, n));
+  }
+
+  /**
+   * The value, or a template's rendered result, as a list of tokens. Home
+   * Assistant parses a rendered result, so a template that renders a list
+   * arrives as an array and a bare number as a number. A string is split on
+   * commas. Anything else -- null, '', a mapping -- is no opinion: [].
+   */
+  static defaultSelectionTokens(v) {
+    const one = (x) => (typeof x === 'string' ? x.trim()
+      : (typeof x === 'number' && Number.isFinite(x) ? String(x) : ''));
+    if (Array.isArray(v)) return v.map(one).filter(Boolean);
+    if (typeof v === 'number') return Number.isFinite(v) ? [String(v)] : [];
+    if (typeof v !== 'string') return [];
+    return v.split(',').map((s) => s.trim()).filter(Boolean);
+  }
+
+  /** The page's address without its hash: what a navigation changes. */
+  static _pageUrl() {
+    try {
+      return typeof location !== 'undefined' && location
+        ? `${location.pathname || ''}${location.search || ''}` : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /** The URL's query parameters, as a plain object for the template. */
+  static _queryParams() {
+    try {
+      const s = typeof location !== 'undefined' && location ? location.search : '';
+      return s ? Object.fromEntries(new URLSearchParams(s)) : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  /** Kiosk Satellite's page API, or null outside the app. It injects
+   *  `window.kioskSatellite` into the top document at document start. */
+  static kioskFacade() {
+    const ks = typeof window !== 'undefined' ? window.kioskSatellite : null;
+    return ks && ks.platform === 'kiosksatellite' && typeof ks.getDeviceInfo === 'function' ? ks : null;
+  }
+
+  /**
+   * The tablet's identity, asked of Kiosk Satellite ONCE per page and shared
+   * by every card: `getDeviceInfo()` reads the whole device (CPU, memory,
+   * storage, every network), resolves null on failure and never rejects. One
+   * retry on null. After `KIOSK_PROBE_TIMEOUT_MS` the probe counts as settled
+   * without an answer, so a template renders with empty kiosk variables; an
+   * answer that arrives later still reaches every card that asked
+   * (`_dsInputsChanged`), which renews its subscription.
+   */
+  static _kioskLookup(card) {
+    const S = SpatialLightColorCard;
+    let p = S._kioskProbe;
+    if (!p) {
+      p = S._kioskProbe = { settled: false, done: false, info: null, waiters: new Set() };
+      const ks = S.kioskFacade();
+      if (ks) S._kioskAsk(p, ks);
+      else { p.settled = true; p.done = true; }
+    }
+    if (card && !p.done) p.waiters.add(card);
+    return p;
+  }
+
+  static _kioskAsk(p, ks) {
+    const S = SpatialLightColorCard;
+    const notify = () => {
+      for (const c of [...p.waiters]) {
+        // A card off the page re-reads the probe when it connects again.
+        if (!c.isConnected || !c._ds) { p.waiters.delete(c); continue; }
+        c._dsInputsChanged();
+      }
+      if (p.done) p.waiters.clear();
+    };
+    const timer = setTimeout(() => {
+      if (p.settled) return;
+      p.settled = true;
+      notify();
+    }, S.KIOSK_PROBE_TIMEOUT_MS);
+    let tries = 0;
+    const ask = () => {
+      tries++;
+      let pr;
+      try { pr = Promise.resolve(ks.getDeviceInfo()); } catch (_) { pr = Promise.resolve(null); }
+      pr.then((info) => info, () => null).then((info) => {
+        if (info && typeof info === 'object' && typeof info.name === 'string' && info.name.trim()) {
+          p.info = info;
+        } else if (tries < 2) {
+          ask();
+          return;
+        }
+        clearTimeout(timer);
+        p.settled = true;
+        p.done = true;
+        notify();
+      });
+    };
+    ask();
+  }
+
+  /**
+   * The Home Assistant device of the Kiosk Satellite tablet this page runs
+   * on, or null. The app registers each tablet as an ESPHome device whose
+   * manufacturer is `kiosk_satellite` (HA splits its project name
+   * `kiosk_satellite.bluetooth_proxy`), and whose `name` is the app's Device
+   * name setting -- the same setting `getDeviceInfo().name` reports. A rename
+   * in HA goes to `name_by_user`, which matches too. The manufacturer test is
+   * what keeps out another integration's device that happens to share the
+   * name (a media player called after the tablet). Exact names first, then
+   * case-insensitive; the LAN address (the host of the device's
+   * `configuration_url`, present while the app's remote management is on)
+   * breaks a tie or stands in when no name matches. Anything but exactly one
+   * device is no identity. Walks hass.devices, never hass.states; memoized on
+   * the registry object and the probe's answer.
+   */
+  _kioskDevice(info) {
+    const ds = this._ds;
+    const devices = this._hass && this._hass.devices;
+    if (!ds || !devices || !info) return null;
+    const m = ds.kioskMemo;
+    if (m && m.devices === devices && m.info === info) return m.device;
+    const name = String(info.name || '').trim();
+    const ip = typeof info.ip === 'string' ? info.ip.trim() : '';
+    const kiosks = Object.values(devices).filter((d) => d && d.manufacturer === 'kiosk_satellite');
+    const named = (fold) => kiosks.filter((d) => [d.name, d.name_by_user].some((n) => typeof n === 'string'
+      && (fold ? n.trim().toLowerCase() === name.toLowerCase() : n.trim() === name)));
+    const hostOf = (d) => {
+      try { return typeof d.configuration_url === 'string' ? new URL(d.configuration_url).hostname : ''; } catch (_) { return ''; }
+    };
+    let pool = name ? named(false) : [];
+    if (!pool.length && name) pool = named(true);
+    if (pool.length !== 1 && ip) {
+      const byIp = (pool.length ? pool : kiosks).filter((d) => hostOf(d) === ip);
+      if (byIp.length === 1) pool = byIp;
+    }
+    const device = pool.length === 1 ? pool[0] : null;
+    if (!device && !ds.kioskNoted) {
+      ds.kioskNoted = true;
+      console.info(`[spatial-lights-card] default_selection: ${pool.length ? 'several' : 'no'} Kiosk Satellite devices match this tablet's Device name; the kiosk variables stay empty`);
+    }
+    ds.kioskMemo = { devices, info, device };
+    return device;
+  }
+
+  /**
+   * The variables a `default_selection` template renders with, or null while
+   * one it uses is still unknown. Always the same keys, '' when unknown:
+   * `user` / `user_id` (the dashboard user; `user` is the name, as HA's own
+   * markdown card passes it), `kiosk` (true inside Kiosk Satellite),
+   * `kiosk_name`, `kiosk_device_id`, `kiosk_area` (the tablet's own HA area
+   * id) and `kiosk_area_name`, and `query` (the URL's query parameters).
+   * The area is worked out here rather than by `area_id(device)` in the
+   * template, because a server-side lookup is not re-rendered when the
+   * registry changes, while hass.devices and hass.areas are live.
+   */
+  _dsVariables() {
+    const h = this._hass;
+    if (!h) return null;
+    const u = h.user || {};
+    const vars = {
+      user: typeof u.name === 'string' ? u.name : '',
+      user_id: typeof u.id === 'string' ? u.id : '',
+      kiosk: false, kiosk_name: '', kiosk_device_id: '', kiosk_area: '', kiosk_area_name: '',
+      query: SpatialLightColorCard._queryParams(),
+    };
+    // Only a template that names a kiosk variable asks the tablet who it is
+    // (`query.kiosk` does not).
+    if (/(^|[^.\w])kiosk/.test(this._dsTemplate || '')) {
+      const S = SpatialLightColorCard;
+      if (S.kioskFacade()) {
+        vars.kiosk = true;
+        const p = S._kioskLookup(this);
+        if (!p.settled) return null;
+        if (p.info) {
+          vars.kiosk_name = String(p.info.name).trim();
+          if (!h.devices || !h.areas) return null;
+          const d = this._kioskDevice(p.info);
+          if (d) {
+            vars.kiosk_device_id = typeof d.id === 'string' ? d.id : '';
+            const areaId = typeof d.area_id === 'string' ? d.area_id : '';
+            const a = areaId && h.areas[areaId];
+            vars.kiosk_area = areaId;
+            vars.kiosk_area_name = (a && typeof a.name === 'string') ? a.name : '';
+          }
+        }
+      }
+    }
+    return vars;
+  }
+
+  /**
+   * Build, update or tear down the feature's state for the config setConfig
+   * just normalized. A card without the option returns at once and never
+   * builds any. Only a CHANGED value is applied again; the same value set
+   * again (HA re-sets config freely) keeps the subscription and the
+   * selection.
+   */
+  _dsConfigure(prevDefault, prevIdle) {
+    const c = this._config;
+    const value = c.default_selection;
+    if (value == null) {
+      if (this._ds) this._dsTeardown();
+      return;
+    }
+    const S = SpatialLightColorCard;
+    const fresh = !this._ds;
+    const ds = this._ds || (this._ds = {
+      gen: 0, want: null, openKey: null, appliedKey: undefined,
+      unsub: null, subKey: null, wantKey: null,
+      result: undefined, resultKey: undefined, resultSubKey: undefined,
+      under: null, kick: null, idleTimer: null, lastActivity: 0, listeners: null,
+      seen: false, detachedAt: null, detachedUrl: null, sleptAt: null, warned: new Set(),
+      appliedSel: false, aspectWait: null,
+    });
+    const tpl = S.isTemplateString(value) ? value : null;
+    if (fresh || tpl !== this._dsTemplate) {
+      this._dsUnsubscribe();
+      ds.result = undefined;
+      ds.resultKey = undefined;
+      ds.resultSubKey = undefined;
+      ds.wantKey = null;
+    }
+    this._dsTemplate = tpl;
+    const changed = fresh || JSON.stringify(prevDefault == null ? null : prevDefault) !== JSON.stringify(value);
+    if ((prevIdle || 0) !== c.default_selection_idle && ds.idleTimer) {
+      clearTimeout(ds.idleTimer);
+      ds.idleTimer = null;
+    }
+    if (changed) this._dsRequest('open');
+    if (!this.isConnected) return;
+    ds.seen = true;
+    if (changed) ds.lastActivity = Date.now();
+    this._dsListen(true);
+    this._dsEnsureSubscription();
+    this._dsArmIdle();
+    this._dsKick();
+  }
+
+  _dsTeardown() {
+    const ds = this._ds;
+    if (!ds) return;
+    this._dsUnsubscribe();
+    this._dsCancelKick();
+    if (ds.idleTimer) clearTimeout(ds.idleTimer);
+    ds.idleTimer = null;
+    this._dsListen(false);
+    const p = SpatialLightColorCard._kioskProbe;
+    if (p) p.waiters.delete(this);
+    this._ds = null;
+    this._dsTemplate = null;
+  }
+
+  /**
+   * Ask for the default to be applied. One slot, ranked: an idle return
+   * applies whatever happened since, an open only if nobody chose before
+   * the default could be resolved, a follow only while nobody has changed the
+   * selection since the default was last applied. A lower request never
+   * replaces a higher one.
+   *
+   * An idle return keeps what it outranks in `under`: a hand on the card
+   * before the return could be applied cancels the return (`_dsActivity`),
+   * and whatever was waiting underneath it, an open with its own key or a
+   * follow, is pending again.
+   */
+  _dsRequest(kind) {
+    const ds = this._ds;
+    if (!ds) return;
+    const S = SpatialLightColorCard;
+    const rank = { follow: 1, open: 2, idle: 3 };
+    if (ds.want === 'idle' && kind !== 'idle') {
+      if (!ds.under || rank[ds.under] <= rank[kind]) {
+        ds.under = kind;
+        if (kind === 'open') ds.openKey = S._selKey(this._selectedLights);
+      }
+      return;
+    }
+    if (ds.want && rank[ds.want] > rank[kind]) return;
+    if (kind === 'idle' && ds.want !== 'idle') ds.under = ds.want;
+    ds.want = kind;
+    if (kind === 'open') ds.openKey = S._selKey(this._selectedLights);
+  }
+
+  /** "Someone changed the selection since the default was last applied."
+   *  Derived, never stored, so no selection path has to report itself. */
+  _dsTouched() {
+    const ds = this._ds;
+    return !ds || SpatialLightColorCard._selKey(this._selectedLights) !== ds.appliedKey;
+  }
+
+  /** "What is selected is the default's, and nobody has changed it": the
+   *  default selected something (not an empty, no-opinion result that only
+   *  recorded the user's selection) and the selection is still that. */
+  _dsOwnsSelection() {
+    const ds = this._ds;
+    return !!(ds && ds.appliedSel && !this._dsTouched());
+  }
+
+  /**
+   * A hand is still on the card, or a mode owns the canvas: applying now
+   * would pull the selection out from under it. Not `_moreInfoOpen`: Home
+   * Assistant closes its more-info dialog without telling the card, so that
+   * flag can stay up for good, and an idle return it blocked would never come.
+   */
+  _dsGestureLive() {
+    const cf = this._els && this._els.controlsFloating;
+    return !!(this._dragState || this._selectionStart || this._selectionBox || this._roomPress
+      || this._pendingTap || this._activeSliderGesture
+      || this._editPositionsMode || this._wallEditMode
+      || (cf && cf.classList && cf.classList.contains('dragging')));
+  }
+
+  /**
+   * Try a pending request on the next frame, then in a task of its own (the
+   * warm-up's pattern, so a first load cuts its rooms after the first paint,
+   * never inside it), with a timeout backstop for a hidden page, which runs no
+   * frames. Coalesced; free when nothing is pending, which is what lets the
+   * canvas observer, `_onCanvasGeometryChanged`, `_repaintCanvasLayers` and
+   * `_renderAll` call it on every pass.
+   */
+  _dsKick() {
+    const ds = this._ds;
+    if (!ds || !ds.want || ds.kick || !this.isConnected) return;
+    const k = ds.kick = { frame: null, timer: null, backstop: null };
+    const run = () => {
+      if (ds.kick !== k) return;
+      this._dsCancelKick();
+      if (this._ds === ds) this._dsTryApply();
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      k.frame = requestAnimationFrame(() => { k.frame = null; if (ds.kick === k) k.timer = setTimeout(run, 0); });
+      k.backstop = setTimeout(run, 250);
+    } else {
+      k.timer = setTimeout(run, 0);
+    }
+  }
+
+  _dsCancelKick() {
+    const ds = this._ds;
+    const k = ds && ds.kick;
+    if (!k) return;
+    ds.kick = null;
+    if (k.frame != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(k.frame);
+    if (k.timer != null) clearTimeout(k.timer);
+    if (k.backstop != null) clearTimeout(k.backstop);
+  }
+
+  /**
+   * Apply the pending request if everything it needs is here: the card on
+   * the page with its DOM, the value (a template's result for the variables
+   * it is rendering with now), and a resolvable selection. Otherwise it stays
+   * pending, and whatever was missing kicks it again when it arrives. True
+   * when it was consumed.
+   */
+  _dsTryApply() {
+    const ds = this._ds;
+    if (!ds || !ds.want) return false;
+    if (!this.isConnected || !this._hass || !this._els || !this._els.canvas || !this._config.default_selection) return false;
+    if (this._dsGestureLive()) return false;
+    let value;
+    if (this._dsTemplate) {
+      if (ds.result === undefined || !ds.wantKey || ds.resultSubKey !== ds.wantKey) return false;
+      value = ds.result;
+    } else {
+      value = this._config.default_selection;
+    }
+    const S = SpatialLightColorCard;
+    const want = ds.want;
+    // The user chose before the default could be resolved: theirs stands.
+    if (want === 'open' && S._selKey(this._selectedLights) !== ds.openKey) { ds.want = ds.under = null; return false; }
+    if (want === 'follow' && this._dsTouched()) { ds.want = ds.under = null; return false; }
+    const res = this._resolveDefaultSelection(value);
+    if (!res.ready) return false;
+    ds.want = ds.under = null;
+    this._applyDefaultSelection(res);
+    return true;
+  }
+
+  /**
+   * What a default selects, or `{ready: false}` while something it needs is
+   * not here yet (the registries, or the room model, which needs the plan's
+   * shape). Tokens, unioned:
+   *
+   * - a light on this plan (in `entities`) selects that light, exempt or not:
+   *   naming a light is pointing at it, as `default_entity` is. A light id
+   *   the plan does not show is ignored;
+   * - anything else is an Home Assistant AREA, by id, then name
+   *   (case-insensitive), then alias. With `room_tap`, an area selects
+   *   EXACTLY what tapping its drawn room selects -- the room(s) whose
+   *   caption leads with that area, else those that name it second -- so the
+   *   outline, caption and the panel's place beside the room all follow. With
+   *   no room tap, or no room under that area, it selects the plan's lights
+   *   in that area (the light's area, else its device's), less the group
+   *   exempt ones, like every implicit selection.
+   */
+  _resolveDefaultSelection(value) {
+    const tokens = SpatialLightColorCard.defaultSelectionTokens(value);
+    const ids = new Set();
+    const rooms = [];
+    const names = [];
+    let areas = 0, lights = 0, skipped = 0;
+    let model;
+    const listed = new Set((this._config.entities || []).filter((e) => typeof e === 'string'));
+    for (const tok of tokens) {
+      if (listed.has(tok)) {
+        if (this._isSelectableEntity(tok)) { ids.add(tok); lights++; }
+        continue;
+      }
+      if (/^[a-z0-9_]+\.[a-z0-9_]+$/.test(tok)) continue;
+      const h = this._hass;
+      if (!h || !h.areas || !h.entities || !h.devices) return { ready: false };
+      const areaId = this._areaIdFor(tok);
+      if (!areaId) continue;
+      areas++;
+      let matched = [];
+      if (this._config.room_tap) {
+        if (model === undefined) {
+          // Rooms cut on the provisional box now would be cut again the
+          // moment the plan image's own ratio lands.
+          if (this._dsAspectPending()) return { ready: false };
+          model = this._roomModel(true);
+        }
+        if (!model) return { ready: false };
+        matched = this._roomsForArea(model, areaId);
+      }
+      if (matched.length) {
+        for (const r of matched) {
+          if (rooms.includes(r)) continue;
+          rooms.push(r);
+          r.selectable.forEach((id) => ids.add(id));
+          skipped += r.exempt.length;
+          const nm = this._roomName(r);
+          if (!names.includes(nm)) names.push(nm);
+        }
+      } else {
+        this._areaLights(areaId).forEach((id) => ids.add(id));
+        const a = h.areas[areaId];
+        const nm = (a && a.name) || areaId;
+        if (!names.includes(nm)) names.push(nm);
+      }
+    }
+    const n = ids.size;
+    const label = areas && !lights
+      ? `${names.join(' + ')} selected, ${n} light${n === 1 ? '' : 's'}${skipped ? `, ${skipped} skipped` : ''}`
+      : `${n} light${n === 1 ? '' : 's'} selected`;
+    return { ready: true, ids, rooms, label };
+  }
+
+  /**
+   * True while the canvas takes its shape from the plan image and the image's
+   * size is still being measured: until it lands, the canvas box -- and so
+   * every room cut on it -- is provisional (`_planAspect`). A failed image
+   * (cached as null) or one already measured is not pending. The default is
+   * tried again when the measurement settles, whichever way, since a failed
+   * one does not change the canvas and nothing else would kick.
+   */
+  _dsAspectPending() {
+    if (!this._wantsAutoAspect()) return false;
+    const dims = SpatialLightColorCard._imageSizeCache.get(this._config.background_image.url);
+    if (!dims || typeof dims.then !== 'function') return false;
+    const ds = this._ds;
+    if (ds && ds.aspectWait !== dims) {
+      ds.aspectWait = dims;
+      dims.then(() => {
+        if (this._ds !== ds || ds.aspectWait !== dims) return;
+        ds.aspectWait = null;
+        this._dsKick();
+      });
+    }
+    return true;
+  }
+
+  /**
+   * The room model was replaced (a new plan shape: the image's ratio landing,
+   * a canvas whose width settled; new walls; a light moved). A default still
+   * as it was applied -- nobody has touched it -- is resolved again on the new
+   * cut, as a follow: room ids are renumbered and membership can change, and
+   * a selection left over from the old cut is no longer what a tap selects.
+   * Nothing to do while a request is pending (it resolves on the new cut
+   * anyway, and this runs inside a resolution too).
+   */
+  _dsRoomsChanged() {
+    const ds = this._ds;
+    if (!ds || ds.want || this._dsTouched()) return;
+    this._dsRequest('follow');
+    this._dsKick();
+  }
+
+  /**
+   * An area id for a token. Exact matches first -- the id, then a name --
+   * then the same ignoring case and surrounding spaces, the NAME before the
+   * id there: an id is a slug fixed when the area was created, so a name
+   * typed with other capitals is far likelier to mean the area that has that
+   * name today. Aliases last. Walks hass.areas.
+   */
+  _areaIdFor(token) {
+    const areas = this._hass && this._hass.areas;
+    if (!areas) return null;
+    const own = (k) => Object.prototype.hasOwnProperty.call(areas, k);
+    if (own(token)) return token;
+    const ids = Object.keys(areas).filter((id) => areas[id]);
+    const name = (id) => (typeof areas[id].name === 'string' ? areas[id].name.trim() : '');
+    const exact = ids.find((id) => name(id) === token);
+    if (exact) return exact;
+    const low = token.toLowerCase();
+    const named = ids.find((id) => name(id).toLowerCase() === low);
+    if (named) return named;
+    if (own(low)) return low;
+    const alias = ids.find((id) => Array.isArray(areas[id].aliases)
+      && areas[id].aliases.some((x) => typeof x === 'string' && x.trim().toLowerCase() === low));
+    return alias || null;
+  }
+
+  /** The drawn rooms named after an area: those whose caption leads with it,
+   *  else those whose caption joins it second (a third or more of the room's
+   *  lights, the `_roomName` rule). */
+  _roomsForArea(model, areaId) {
+    const primary = [], secondary = [];
+    for (const room of model.rooms) {
+      const { ranked, total } = this._roomAreaRanking(room);
+      if (!ranked.length) continue;
+      if (ranked[0][0] === areaId) primary.push(room);
+      else if (ranked.length > 1 && ranked[1][0] === areaId && ranked[1][1] * 3 >= total) secondary.push(room);
+    }
+    return primary.length ? primary : secondary;
+  }
+
+  /** The plan's lights in an area, as an implicit selection takes them: placed,
+   *  selectable and not group exempt (the `_roomLights` filter). */
+  _areaLights(areaId) {
+    const out = [];
+    const pos = this._config.positions || {};
+    for (const id of (this._config.entities || [])) {
+      if (typeof id !== 'string' || out.includes(id)) continue;
+      const p = pos[id];
+      if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      if (!this._isSelectableEntity(id) || this._isGroupExempt(id)) continue;
+      if (this._entityAreaId(id) === areaId) out.push(id);
+    }
+    return out;
+  }
+
+  /**
+   * Put the default in place the way a room TAP does (`_commitRoomPress`):
+   * no double-tap memory, the tapped room remembered with t = 0 (so the next
+   * real tap is never read as a repeat, and a one-light room still outlines),
+   * then the one selection funnel, which draws the outline and caption and
+   * places the floating panel beside the room. No flash -- a flash
+   * acknowledges a hand, and nobody gestured. An empty result is no opinion:
+   * the selection is left as it is. Either way the result is what "touched"
+   * is measured from.
+   */
+  _applyDefaultSelection(res) {
+    const S = SpatialLightColorCard;
+    const ds = this._ds;
+    // Whose selection this leaves: the default's when it selected something,
+    // and after an empty result whoever's it already was.
+    const owned = res.ids.size > 0 || this._dsOwnsSelection();
+    if (res.ids.size) {
+      const key = S._selKey(res.ids);
+      const last = res.rooms.length ? res.rooms[res.rooms.length - 1] : null;
+      if (key !== S._selKey(this._selectedLights)) {
+        this._lastTap = null;
+        this._lastRoomTap = last ? { id: last.id, t: 0, key } : null;
+        this._commitSelection(res.ids);
+        this._announce(res.label);
+      } else if (last && !(this._lastRoomTap && this._lastRoomTap.id === last.id && this._lastRoomTap.key === key)) {
+        // Already selected, perhaps by hand: it still reads as the room.
+        this._lastRoomTap = { id: last.id, t: 0, key };
+        this._syncRoomVisuals();
+      }
+    }
+    if (ds) {
+      ds.appliedKey = S._selKey(this._selectedLights);
+      ds.appliedSel = owned;
+    }
+  }
+
+  /**
+   * Render the template, keeping one live `render_template` subscription for
+   * exactly the current template and variables. Idempotent on that key; a
+   * new key drops the old subscription first. Same race guard as
+   * `_subscribeTemplates`: every subscription carries the generation it was
+   * made in, and one that resolves after it was superseded is dropped.
+   * home-assistant-js-websocket re-subscribes by itself after a reconnect.
+   * A plain value never subscribes.
+   */
+  _dsEnsureSubscription() {
+    const ds = this._ds;
+    const tpl = this._dsTemplate;
+    if (!ds || !tpl || !this.isConnected || !this._hass) return;
+    const vars = this._dsVariables();
+    if (!vars) { ds.wantKey = null; return; }
+    const key = tpl + '\n' + JSON.stringify(vars);
+    ds.wantKey = key;
+    if (ds.subKey === key) return;
+    this._dsUnsubscribe();
+    const conn = this._hass.connection;
+    if (!conn || typeof conn.subscribeMessage !== 'function') { this._dsOnResult(null, key); return; }
+    const gen = ds.gen;
+    ds.subKey = key;
+    let p;
+    try {
+      p = conn.subscribeMessage((msg) => this._dsOnMessage(ds, gen, key, msg), {
+        type: 'render_template', template: tpl, variables: vars, report_errors: true,
+      });
+    } catch (err) {
+      p = Promise.reject(err);
+    }
+    Promise.resolve(p).then((unsub) => {
+      if (this._ds !== ds || gen !== ds.gen) { SpatialLightColorCard._dsDrop(unsub); return; }
+      ds.unsub = unsub;
+    }, (err) => {
+      if (this._ds !== ds || gen !== ds.gen) return;
+      ds.subKey = null;
+      this._dsWarnOnce(err && err.message ? err.message : String(err && err.code || err));
+      this._dsOnResult(null, key);
+    });
+  }
+
+  /** One event of a subscription. Only the subscription of THIS state and
+   *  generation counts: `gen` restarts with a new state (the option removed
+   *  and set again on the same element), and home-assistant-js-websocket keeps
+   *  delivering an old subscription's events until its unsubscribe round trip
+   *  is over, so the generation alone could match an old one. */
+  _dsOnMessage(ds, gen, key, msg) {
+    if (!ds || this._ds !== ds || gen !== ds.gen || !msg) return;
+    if (Object.prototype.hasOwnProperty.call(msg, 'result')) { this._dsOnResult(msg.result, key); return; }
+    if (msg.error) {
+      this._dsWarnOnce(String(msg.error));
+      // A warning comes beside a result; an ERROR is the result.
+      if (!msg.level || msg.level === 'ERROR') this._dsOnResult(null, key);
+    }
+  }
+
+  _dsWarnOnce(text) {
+    const ds = this._ds;
+    if (!ds || ds.warned.has(text)) return;
+    ds.warned.add(text);
+    console.warn(`[spatial-lights-card] default_selection template: ${text}`);
+  }
+
+  /** Drop a subscription, and drop the closed socket's rejection with it. */
+  static _dsDrop(unsub) {
+    if (typeof unsub !== 'function') return;
+    try {
+      const r = unsub();
+      if (r && typeof r.catch === 'function') r.catch(() => {});
+    } catch (_) { /* already gone */ }
+  }
+
+  /** End the subscription. The last result stays, with the variables it was
+   *  rendered for, so a re-attach can apply it at once. */
+  _dsUnsubscribe() {
+    const ds = this._ds;
+    if (!ds) return;
+    ds.gen++;
+    ds.subKey = null;
+    const unsub = ds.unsub;
+    ds.unsub = null;
+    if (unsub) SpatialLightColorCard._dsDrop(unsub);
+  }
+
+  /**
+   * A rendered result. A pending open or idle return just takes it. A
+   * CHANGED result is followed only while nobody has changed the selection
+   * since the default was last applied; otherwise it is kept for the next
+   * open or idle return.
+   */
+  _dsOnResult(result, key) {
+    const ds = this._ds;
+    if (!ds) return;
+    const value = result === undefined ? null : result;
+    const rkey = JSON.stringify(value);
+    const changed = ds.result === undefined || rkey !== ds.resultKey;
+    ds.result = value;
+    ds.resultKey = rkey;
+    ds.resultSubKey = key;
+    // A pending open or idle return takes the new result as it is; a
+    // changed result is followed while nobody has touched the selection
+    // (under a pending idle return, as what a hand gives back).
+    if (changed && !this._dsTouched()) this._dsRequest('follow');
+    this._dsKick();
+  }
+
+  /** Four identity compares per hass update: the user and the three
+   *  registries are new objects only when they change. Never hass.states. */
+  _dsOnHass() {
+    const ds = this._ds;
+    const h = this._hass;
+    if (!ds || !h) return;
+    if (ds.hUser === h.user && ds.hDevices === h.devices && ds.hAreas === h.areas && ds.hEntities === h.entities) return;
+    ds.hUser = h.user;
+    ds.hDevices = h.devices;
+    ds.hAreas = h.areas;
+    ds.hEntities = h.entities;
+    this._dsInputsChanged();
+  }
+
+  /** Something the variables or the resolution read has changed. */
+  _dsInputsChanged() {
+    if (!this._ds) return;
+    this._dsEnsureSubscription();
+    this._dsKick();
+  }
+
+  /**
+   * The card was attached. The first attach is the map opening; so is one
+   * whose page address changed while the card was off the page (the view left
+   * and navigated back to), and one after a detach of
+   * `DEFAULT_SELECTION_REOPEN_MS` or more. Any other is HA moving the card
+   * and keeps the selection. An open applies AT ONCE when it needs nothing
+   * it does not already have -- a re-attach, whose room model is cut and
+   * whose template result is cached for the same variables -- and otherwise
+   * on a kick.
+   */
+  _dsOnConnect() {
+    const ds = this._ds;
+    if (!ds) return;
+    const S = SpatialLightColorCard;
+    const now = Date.now();
+    const away = ds.detachedAt != null;
+    const open = !ds.seen
+      || (away && (ds.detachedUrl !== S._pageUrl() || now - ds.detachedAt >= S.DEFAULT_SELECTION_REOPEN_MS));
+    ds.seen = true;
+    ds.detachedAt = null;
+    ds.detachedUrl = null;
+    if (open) {
+      this._dsRequest('open');
+      ds.lastActivity = now;
+      // A Kiosk sleep whose wake this card missed while away is over.
+      ds.sleptAt = null;
+    }
+    this._dsListen(true);
+    this._dsEnsureSubscription();
+    this._dsArmIdle();
+    if (ds.want === 'open' && (!this._config.room_tap || (this._roomCache && this._roomCache.model))
+      && this._dsTryApply()) return;
+    this._dsKick();
+  }
+
+  _dsOnDisconnect() {
+    const ds = this._ds;
+    if (!ds) return;
+    ds.detachedAt = Date.now();
+    // Already the address navigated TO when a navigation takes the view off
+    // the page; the one navigated back to differs (DEFAULT_SELECTION_REOPEN_MS).
+    ds.detachedUrl = SpatialLightColorCard._pageUrl();
+    this._dsUnsubscribe();
+    this._dsCancelKick();
+    if (ds.idleTimer) { clearTimeout(ds.idleTimer); ds.idleTimer = null; }
+    this._dsListen(false);
+    const p = SpatialLightColorCard._kioskProbe;
+    if (p) p.waiters.delete(this);
+  }
+
+  /**
+   * The card's own listeners, only while it is on the page. On the host, in
+   * the capture phase and passive: any press, wheel or key inside the card is
+   * activity (the idle clock), and the end of a press re-tries a request a
+   * gesture held back. Inside Kiosk Satellite, the screensaver ending or the
+   * screen coming back on is the map opening again: the app hides its
+   * screensaver from `visibilitychange`, and when the map is the view it
+   * returns to, nothing re-attaches the card.
+   */
+  _dsListen(on) {
+    const ds = this._ds;
+    if (!ds) return;
+    if (!on) {
+      if (ds.listeners) for (const [t, type, fn, o] of ds.listeners) t.removeEventListener(type, fn, o);
+      ds.listeners = null;
+      return;
+    }
+    if (ds.listeners) return;
+    const S = SpatialLightColorCard;
+    const opts = { capture: true, passive: true };
+    const act = () => this._dsActivity();
+    const end = () => { this._dsActivity(); this._dsKick(); };
+    const list = [
+      [this, 'pointerdown', act, opts], [this, 'pointerup', end, opts], [this, 'pointercancel', end, opts],
+      [this, 'wheel', act, opts], [this, 'keydown', act, opts],
+    ];
+    if (S.kioskFacade() && typeof window !== 'undefined') {
+      // The first sleep event counts (a screensaver, then the screen going
+      // off), and only a wake from a sleep this card saw is an open: the
+      // second of a screenon + screensaverstop pair is not a second open,
+      // and a card attached during the screensaver has had its open already.
+      const sleep = () => { if (ds.sleptAt == null) ds.sleptAt = Date.now(); };
+      const wake = () => {
+        const t = ds.sleptAt;
+        ds.sleptAt = null;
+        if (t == null || Date.now() - t < S.KIOSK_WAKE_MIN_MS) return;
+        this._dsRequest('open');
+        ds.lastActivity = Date.now();
+        this._dsArmIdle();
+        this._dsKick();
+      };
+      list.push([window, 'kiosksatellite:screensaverstart', sleep, undefined],
+        [window, 'kiosksatellite:screenoff', sleep, undefined],
+        [window, 'kiosksatellite:screensaverstop', wake, undefined],
+        [window, 'kiosksatellite:screenon', wake, undefined]);
+    }
+    for (const [t, type, fn, o] of list) t.addEventListener(type, fn, o);
+    ds.listeners = list;
+  }
+
+  _dsActivity() {
+    const ds = this._ds;
+    if (!ds) return;
+    ds.lastActivity = Date.now();
+    // An idle return asked for but not applied yet (it waits a frame): this
+    // hand restarted the idle clock, so the return waits for a new idle
+    // period instead of replacing what the hand is doing. What it outranked
+    // is pending again.
+    if (ds.want === 'idle') {
+      ds.want = ds.under;
+      ds.under = null;
+    }
+    this._dsArmIdle();
+  }
+
+  /** `default_selection_idle` in ms, or 0. Never in the editor preview. */
+  _dsIdleMs() {
+    const s = this._config && this._config.default_selection_idle;
+    return s > 0 ? s * 1000 : 0;
+  }
+
+  /**
+   * One timer for the idle return, armed by activity and re-arming itself
+   * for what is left when it fires early (the field scratch's pattern), so a
+   * press costs a clock read rather than a clearTimeout/setTimeout pair.
+   */
+  _dsArmIdle() {
+    const ds = this._ds;
+    if (!ds || ds.idleTimer || !this.isConnected) return;
+    const ms = this._dsIdleMs();
+    if (!ms || this._isInsideEditorPreview()) return;
+    const due = (ds.lastActivity || Date.now()) + ms;
+    ds.idleTimer = setTimeout(() => this._dsIdleFire(), Math.max(0, due - Date.now()));
+  }
+
+  _dsIdleFire() {
+    const ds = this._ds;
+    if (!ds) return;
+    ds.idleTimer = null;
+    const ms = this._dsIdleMs();
+    if (!ms || !this.isConnected) return;
+    const left = (ds.lastActivity || 0) + ms - Date.now();
+    if (left > 0) { ds.idleTimer = setTimeout(() => this._dsIdleFire(), left); return; }
+    if (this._dsGestureLive()) { ds.lastActivity = Date.now(); this._dsArmIdle(); return; }
+    this._dsRequest('idle');
+    this._dsKick();
+  }
+
+  /** The page is visible again: an idle return that came due while its
+   *  timers were throttled happens now. */
+  _dsIdleCheck() {
+    const ds = this._ds;
+    if (!ds || !ds.idleTimer) return;
+    const ms = this._dsIdleMs();
+    if (ms && Date.now() - (ds.lastActivity || 0) >= ms) {
+      clearTimeout(ds.idleTimer);
+      ds.idleTimer = null;
+      this._dsIdleFire();
+    }
   }
 
   /**
@@ -19583,6 +20595,15 @@ class SpatialLightColorCardEditor extends HTMLElement {
               <div><div class="label">Tap a Room to Select It</div><div class="sublabel">Tap the floor of a room, between its walls, to select its lights; tap it again to clear. Hold the floor to ADD a room. Rooms come from your walls (doors count as closed); split an open plan with <code>room_dividers</code> in YAML.</div></div>
               <ha-switch id="cfgRoomTap"></ha-switch>
             </div>
+            <div class="input-row">
+              <label>Default Selection</label>
+              <input type="text" id="cfgDefaultSelection" placeholder="{{ kiosk_area }}">
+              <div class="sublabel">Selected whenever the map opens: an area (its id or name), a light, a comma-separated list, or a template. With room taps on, an area selects its room exactly as a tap would. Template variables: <code>kiosk_area</code>, <code>kiosk_area_name</code>, <code>kiosk_name</code> and <code>kiosk_device_id</code> (the Kiosk Satellite tablet's own device in Home Assistant; empty elsewhere), <code>user</code>, <code>user_id</code> and <code>query</code> (the URL's parameters). Leave empty to turn it off.</div>
+            </div>
+            <div class="option-row">
+              <div><div class="label">Return to Default After</div><div class="sublabel">Seconds with nobody touching the card before the selection goes back to the default. Leave empty to never go back.</div></div>
+              <input type="number" id="cfgDefaultSelectionIdle" min="0" max="86400" step="5" placeholder="Never" style="width:110px;">
+            </div>
             <div class="option-row">
               <div><div class="label">Area Selection Shape</div><div class="sublabel">What a drag on empty canvas draws. The rectangle is the classic rubber band; the lasso follows your finger and selects everything inside the outline, notches and all.</div></div>
               <select id="cfgSelectionMode">
@@ -19661,6 +20682,11 @@ class SpatialLightColorCardEditor extends HTMLElement {
     // come up showing an empty colour box.
     setVal('cfgSelectionMode', c.selection_mode === 'lasso' ? 'lasso' : 'box');
     setVal('cfgSelectionSwapHold', c.selection_swap_hold || '');
+    // A YAML list shows as the comma list the field writes back, which the
+    // card reads the same way.
+    const defSel = c.default_selection;
+    setVal('cfgDefaultSelection', Array.isArray(defSel) ? defSel.join(', ') : (defSel == null ? '' : String(defSel)));
+    setVal('cfgDefaultSelectionIdle', c.default_selection_idle || '');
     const selCol = c.selection_color;
     const selHex = Array.isArray(selCol) && selCol.length >= 3
       ? '#' + selCol.slice(0, 3).map(n =>
@@ -20185,6 +21211,23 @@ class SpatialLightColorCardEditor extends HTMLElement {
       // show the value that will actually be used rather than the one typed.
       if (val == null || val <= 0) delete this._config.selection_swap_hold;
       else this._config.selection_swap_hold = Math.round(Math.min(5000, Math.max(150, val)));
+    });
+    // Default selection and its idle return. Both DELETE their key when
+    // empty. _bindTextInput / _bindNumberInput fire config-changed themselves
+    // after the setter. The field keeps what was typed, a template included;
+    // a YAML list that is not edited stays a list.
+    this._bindTextInput('cfgDefaultSelection', (val) => {
+      const v = (val || '').trim();
+      if (!v) delete this._config.default_selection;
+      else this._config.default_selection = v;
+    });
+    this._bindNumberInput('cfgDefaultSelectionIdle', (val) => {
+      if (val == null || val <= 0) delete this._config.default_selection_idle;
+      else this._config.default_selection_idle = SpatialLightColorCard.normalizeSelectionIdle(val);
+      // Show what was saved: the clamped seconds, or the "Never"
+      // placeholder. HA's echo of the config does not redraw the field.
+      const idleEl = this.shadowRoot.getElementById('cfgDefaultSelectionIdle');
+      if (idleEl) idleEl.value = this._config.default_selection_idle || '';
     });
     // Stored as the typed STRING, which `_normalizeSelectionColor` accepts
     // alongside the [r, g, b] form. Converting to a triplet here would be a

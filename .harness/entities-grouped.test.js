@@ -124,7 +124,10 @@ function cardOf(C, cfg) {
 // `canvas_height_explicit` was a normalized-config key nothing read; v1.60.0 stopped writing it,
 // so it is left out of the comparison (a baseline older than v1.60.0 still carries it).
 const DEAD_CONFIG_KEYS = ['canvas_height_explicit'];
-const liveConfig = (c) => { const o = Object.assign({}, c); for (const k of DEAD_CONFIG_KEYS) delete o[k]; return o; };
+// v1.61.0 added two normalized keys every card carries (`default_selection: null`,
+// `default_selection_idle: 0` when unset, CLAUDE.md §4b); a baseline older than v1.61.0 has neither.
+const NEW_CONFIG_KEYS = ['default_selection', 'default_selection_idle'];
+const liveConfig = (c) => { const o = Object.assign({}, c); for (const k of DEAD_CONFIG_KEYS.concat(NEW_CONFIG_KEYS)) delete o[k]; return o; };
 const cardView = (o) => ({ config: liveConfig(o._config), walls: o._wallGeomVersion, panelKey: o._floatingPosKey() });
 
 // An editor with its DOM render stubbed and every emitted config captured.

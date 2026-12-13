@@ -10,7 +10,7 @@
 - `setConfig(config)` — Lovelace contract; first folds per-light settings written under `entities:` back into the legacy per-entity maps (`unpackEntities`, §0), then normalizes config and re-renders if `hass` is set.
 - The EDITOR's model (`SpatialLightColorCardEditor`'s `this._config`) is always the flat, legacy shape: its `setConfig` unpacks on the way in and `_fireConfigChanged` packs on the way out (§0). Every other line of both classes, and every map name in the rest of this file, is the legacy shape.
 - `set hass(hass)` — Lovelace contract; diffs `prev.states` vs `next.states` over `_watchedEntityIds()` (the lights, canvas-element entities, the adaptive-lighting switch and the wall door sensors) in `_isRelevantHassChange`, and runs `updateLights()` only when something relevant changed. A hass object with the SAME `states` object (HA also replaces hass for themes, the user, panels and the registries) is irrelevant without a lookup. The id list is memoized on the identities of `_config`, `entities`, `canvas_elements`, `glow_walls` and the switch id; the card replaces those arrays whenever it edits them, so a new path that edits one IN PLACE must clear `this._watched`. An irrelevant change re-checks the `ha-icon`s only while `_iconsSettled` is false (§3). First call goes through `_renderAll()`. Every later call is HELD while the card is DETACHED (`_holdHassWhileUnseen`, its first statement): `_hass` still becomes the newest object, `prev` for the next applied update is the last hass the DOM showed (`_hassShown`), and exactly one catch-up runs on reconnect or at HA's next assignment (§8f). A card in a hidden tab is NOT held.
-- **Never enumerate `hass.states` in the card** (`Object.keys/values/entries`, `for…in`; the editor may). Kiosk Assistant's "Filter dashboard updates" treats a card that does as reading every entity and stops filtering the whole view, so a wall tablet then processes every state change in the house. Walk `hass.entities` (the display registry) and look ids up in `hass.states` instead, as `_loadZigbeeGroups` and `findAdaptiveSwitches` do.
+- **Never enumerate `hass.states` in the card** (`Object.keys/values/entries`, `for…in`; the editor may). Kiosk Satellite's "Filter dashboard updates" treats a card that does as reading every entity and stops filtering the whole view, so a wall tablet then processes every state change in the house. Walk `hass.entities` (the display registry) and look ids up in `hass.states` instead, as `_loadZigbeeGroups` and `findAdaptiveSwitches` do.
 - `_renderAll()` — destructive: writes the whole `shadowRoot.innerHTML`, caches element refs, calls `_attachEventListeners()`. Calls `_cancelActiveInteractions()` first so an in-flight gesture commits its pending value before the DOM is wiped.
 - `updateLights()` — non-destructive: walks each `.light` and re-applies classes / styles (color, on/off, selected, unavailable) to the markers whose state OBJECT or selected flag changed since they were last painted (`_markerPaint`, see §3). Every other marker already shows exactly that. Drives `_updateControlValues`, `_refreshColorPresets`, `_requestLightFieldDraw` (the light field, §8), `_repositionLabels`.
 
@@ -54,7 +54,7 @@ The value under a short key is exactly what the legacy map holds for that id, VE
 move values and never interpret them (a `size: '40'` stays a string); the normalizers in setConfig
 run afterwards, as they always did. That is what keeps the two forms losslessly convertible. These
 eleven are every per-entity map setConfig reads; ids also appear in `default_entity`,
-`effect_presets[].lights`, `glow_walls[].entity`, `canvas_elements[].entity` and
+`default_selection` (§4b), `effect_presets[].lights`, `glow_walls[].entity`, `canvas_elements[].entity` and
 `adaptive_lighting.switch`, but those are lists or single ids, not maps keyed by id, and stay where
 they are.
 
@@ -706,11 +706,12 @@ plan" fallbacks in `_getAdaptiveTargets`, `_applyScriptButton` and `_applyEffect
 aimed at one marker still works untouched -- tap, long-press, Shift/Ctrl/Meta-click, Enter on a focused
 light. A tap in particular REPLACES the selection with that one light, so it can never sweep a
 projector in with the ceiling lights; that is why it needed no exemption and why the option's name says
-GROUP selection.
+GROUP selection. Later implicit selections filter the same way, for the same reason: a room tap
+(`roomMembership`'s `selectable`, §4a) and a default selection's area fallback (`_areaLights`, §4b).
 
-**Explicitly naming the light wins, everywhere.** `default_entity` and an effect preset's own
-`restricted` list are the user pointing at it by hand, which carries the same authority a long press
-does, so neither is filtered. Only the implicit `[...this._config.entities]` fallback is. Verified: a
+**Explicitly naming the light wins, everywhere.** `default_entity`, an effect preset's own
+`restricted` list and a light id in `default_selection` (§4b) are the user pointing at it by hand,
+which carries the same authority a long press does, so none of them is filtered. Only the implicit `[...this._config.entities]` fallback is. Verified: a
 script button with `default_entity: light.uv_a` and nothing selected still targets the projector, while
 the same button without one targets the ceilings alone.
 
@@ -1007,8 +1008,10 @@ within 10px of a wall.
 
 **No names on the plan.** The name lives only in the floating panel's grip row (`.cf-room`, absolute,
 `aria-hidden`; the announcer says it instead). From HA areas: `hass.entities[id].area_id`, else the
-device's; the commonest, plus a second when it holds a third or more ("server + Workstation"). Names
-never decide membership.
+device's (`_entityAreaId`, under `_entityAreaName`); the commonest, plus a second when it holds a
+third or more ("server + Workstation"). Names never decide membership. They do decide which room a
+`default_selection` area means (§4b), through `_roomAreaRanking`, which repeats this count keyed by
+area id: change the rule in both or neither.
 
 `_roomStyles()` is emitted only when `room_tap` is on and sits AFTER the selection-colour override,
 so source order cannot hand its rules back to anything earlier.
@@ -1024,7 +1027,374 @@ before), `noAutoDoorways` and `editorSwitch` (deletes the key when off); its `ya
 30ms timer, not rAF: with the pane hidden rAF runs at ~1Hz, which turned a double tap into two taps
 a second apart. And Escape must be dispatched on DOCUMENT, which is where the card listens.
 
-**Cancellation:** `_cancelActiveInteractions()` is the single sink for "abort everything." It releases capture, clears `_dragState` and all timers, drops a queued live colour apply, ends a grip drag (`_endGripDrag`, §7), and commits any pending bar value. It's called from `_onPointerCancel`, `disconnectedCallback`-equivalent (via `_cancelActiveInteractions`), `visibilitychange` (when `document.hidden`), `window.blur`, and at the top of `_renderAll`. The hidden branch of `visibilitychange` also releases the field's scratch canvas (`_releaseFieldScratch`, §8f); the visible branch re-checks the icons and bumps `_fieldGen` before it asks for a draw, so that redraw is a full repaint (§8). Nothing is held while the page is hidden, so there is nothing for it to release.
+**Cancellation:** `_cancelActiveInteractions()` is the single sink for "abort everything." It releases capture, clears `_dragState` and all timers, drops a queued live colour apply, ends a grip drag (`_endGripDrag`, §7), and commits any pending bar value. It's called from `_onPointerCancel`, `disconnectedCallback`-equivalent (via `_cancelActiveInteractions`), `visibilitychange` (when `document.hidden`), `window.blur`, and at the top of `_renderAll`. The hidden branch of `visibilitychange` also releases the field's scratch canvas (`_releaseFieldScratch`, §8f); the visible branch re-checks the icons and bumps `_fieldGen` before it asks for a draw, so that redraw is a full repaint (§8), and, on a card with a default selection, runs `_dsIdleCheck()` (§4b). Nothing is held while the page is hidden, so there is nothing for it to release.
+
+### 4b. Default selection (`default_selection`, `default_selection_idle`)
+
+**What the map opens on, so a wall tablet shows ITS room selected** (v1.61.0). The value is an HA
+area (id or name), light ids, or a Jinja template HA renders to one of those; one config
+(`default_selection: "{{ kiosk_area }}"`) then serves every tablet, because the card passes the
+Kiosk Satellite tablet's own HA area in as a variable. Opt-in and absent by default. **A card
+without it never builds `this._ds`** (the constructor sets null; setConfig's `_dsConfigure` returns
+at once when the value is null and there is no state), and every other hook is a guarded one-liner
+`if (this._ds) ...`: `set hass` (`_dsOnHass`), `connectedCallback` (`_dsOnConnect`),
+`disconnectedCallback` (`_dsOnDisconnect`), the visible branch of `visibilitychange`
+(`_dsIdleCheck`), `_roomModel` when it replaces a model (`_dsRoomsChanged`), `_handleKeyDown`
+(`_dsOwnsSelection` in its engagement test, `_dsActivity` after Escape and Ctrl+A), and the four
+`_dsKick` sites in hot paths listed below. So such a card carries no
+subscription, timer, listener or DOM for the feature; D0 in the test pins that, and with a v1.60.0
+baseline that its whole lifecycle trace equals the baseline's.
+
+**Keys.** Top-level, normalized in setConfig next to `default_entity`:
+
+- `default_selection` (`normalizeDefaultSelection`): a string is trimmed and `''` is null; a finite
+  number becomes its String; a list keeps its strings and finite numbers, trimmed, blanks dropped,
+  and is null when empty; anything else is null (off). A string is a TEMPLATE when
+  `isTemplateString` matches `/\{\{|\{%|\{#/`; otherwise it is areas and light ids, comma
+  separated. `this._dsTemplate` holds the template string, or null.
+- `default_selection_idle` (`normalizeSelectionIdle`): seconds, a number or a numeric string. Not
+  finite or <= 0 is 0 (never return); anything else is clamped to [`DEFAULT_SELECTION_IDLE_MIN` 5,
+  `DEFAULT_SELECTION_IDLE_MAX` 86400]. The minimum is a static so a harness can lower it. Off by
+  default, the file's opt-in convention (`selection_swap_hold`): one shared config also runs on
+  desktops and phones, where a selection that vanishes after a minute is a surprise.
+
+Neither is a per-entity map, so neither goes through `unpackEntities` / `packEntities` (§0) or
+`_pruneEntityKeys`: an unknown id is ignored at resolve time, and a template cannot be pruned.
+
+**Lifecycle of `_ds`: `_dsConfigure(prevDefault, prevIdle)`**, called by setConfig after the
+normalizers (setConfig captures the previous two values before it normalizes). A null value tears
+the state down (`_dsTeardown`: unsubscribe, cancel the kick, clear the idle timer, remove the
+listeners, leave the Kiosk probe's waiters, `_ds = null`). A fresh state, or a changed TEMPLATE,
+unsubscribes and drops the cached result. A changed VALUE (JSON compare with the previous one) is
+an open (`_dsRequest('open')`); the same value set again keeps the subscription and whatever the
+user selected, because HA re-sets config freely (D4l). A changed idle drops the running timer. When
+the card is connected it then listens, ensures the subscription, arms the idle timer and kicks.
+
+**The template is rendered server-side, on its own subscription** (`_dsEnsureSubscription`), kept
+apart from `_subscribeTemplates` because its variables change independently. One live
+`render_template` subscription per key `template + '\n' + JSON.stringify(variables)`: idempotent on
+that key, a new key drops the old one first. `ds.wantKey` is the key the card wants now, `ds.subKey`
+the key it is subscribed to. The message is `{type: 'render_template', template, variables,
+report_errors: true}` (no `strict`, HA's default false). Same race guard as `_subscribeTemplates`,
+with one fix that one lacks: `_dsUnsubscribe` BUMPS `ds.gen`, so a subscribe that resolves after it
+was superseded or after a disconnect is dropped at once (`_dsDrop`, which also swallows a closed
+socket's rejection), and a message carrying a stale generation is ignored. The message callback
+also carries the `ds` it was made for, and `_dsOnMessage(ds, gen, key, msg)` requires
+`this._ds === ds`: `gen` restarts at 0 with a new state (setConfig removing the option and setting
+it again on the same element, which a live hui-card does), and home-assistant-js-websocket keeps
+delivering an old subscription's events until its unsubscribe round trip is over, so the number
+alone matched a late event of the OLD template and stored it as the new one's result (review
+finding, DR4). (`_unsubscribeTemplates`
+does not bump `_templatesGeneration`, so an in-flight canvas-template subscribe that resolves after a
+disconnect keeps a live subscription while detached; pre-existing, not fixed here.)
+
+- `_dsOnMessage`: `result` goes to `_dsOnResult`. `error` is warned once per distinct text
+  (`_dsWarnOnce`, `console.warn`); a level `ERROR` (or none) also counts as a null result, a
+  `WARNING` leaves the result alone. A rejected subscribe is warned, clears `subKey` (a later
+  ensure retries) and counts as null. No connection counts as null.
+- `_dsUnsubscribe` KEEPS `result`, `resultKey` and `resultSubKey` (the key the result was rendered
+  for), so a re-attach whose variables have not changed can apply the cached result at once.
+- Subscribed from `_dsConfigure`, `_dsOnConnect` and `_dsInputsChanged`; never from `_renderAll`.
+  Unsubscribed by `_dsOnDisconnect`, `_dsTeardown` and a template change. home-assistant-js-websocket
+  re-subscribes by itself after a websocket reconnect. A plain value never subscribes.
+
+**Variables (`_dsVariables`)**, always the same keys, `''` when unknown: `user` (`hass.user.name`,
+the same name HA's markdown card passes) and `user_id`; `kiosk` (true inside the app); `kiosk_name`,
+`kiosk_device_id`, `kiosk_area` (an area ID) and `kiosk_area_name`; `query`
+(`_queryParams()`: `Object.fromEntries(new URLSearchParams(location.search))`, read at every ensure).
+It returns null, meaning "not ready, do not subscribe yet" (`wantKey` null), while the Kiosk probe
+has not settled, or while the identity is known but `hass.devices` / `hass.areas` are not loaded
+yet. The tablet is only asked who it is when the template names a kiosk variable,
+`/(^|[^.\w])kiosk/`, so `query.kiosk` alone does not. The area is computed HERE from the live
+registries rather than by `area_id(device)` in the template, because a server-side lookup is not
+re-rendered when the registry changes, while `hass.devices` / `hass.areas` are replaced on every
+registry event and `_dsOnHass` notices.
+
+**Kiosk Satellite identity** (github.com/jxlarrea/kiosk-satellite, read at main da7091b):
+
+- `kioskFacade()`: `window.kioskSatellite` with `platform === 'kiosksatellite'` and a
+  `getDeviceInfo` function, else null. The app injects it at document start, always, into the TOP
+  frame only; HA's dashboard is the top document and the card's shadow DOM shares that `window`.
+  Absent in a desktop browser and in the HA companion app.
+- `_kioskLookup(card)` / `_kioskAsk`: ONE `getDeviceInfo()` per page, shared by every card
+  (`static _kioskProbe = {settled, done, info, waiters}`), because the call reads the whole device
+  (CPU, memory, storage, every network). It resolves null on failure and never rejects; a null or
+  nameless answer is asked once more. After `KIOSK_PROBE_TIMEOUT_MS` (2000) the probe counts as
+  settled without an answer, so the template renders with empty kiosk variables; a later answer
+  still reaches every waiter (`_dsInputsChanged`), which renews the subscription. A waiter that is
+  detached or has lost its `_ds` is dropped and re-reads the probe when it connects again. Outside
+  the app the probe is settled at once.
+- `_kioskDevice(info)`: the tablet's HA device. Walks `Object.values(hass.devices)` (allowed; never
+  `hass.states`) for `manufacturer === 'kiosk_satellite'`: HA's ESPHome integration splits the
+  app's project name `kiosk_satellite.bluetooth_proxy` into manufacturer and model. `model` is
+  deliberately NOT tested, so a rename of that half upstream does not break the match. The
+  manufacturer test is what keeps out another integration's device that shares the tablet's name
+  (a media-player integration naming its player after the tablet, with manufacturer
+  `Kiosk Satellite`). Then `name` or `name_by_user` equal to the trimmed `info.name`: exact, then
+  case-insensitive; then the host of `configuration_url` equal to `info.ip` breaks a tie or stands
+  in. Exactly one match is the device; zero or several are no identity (empty kiosk variables),
+  with one `console.info` per card (`ds.kioskNoted`). Memoized on (`hass.devices` identity, `info`).
+- Why those fields: `getDeviceInfo().name` is the app's Device name setting (Settings > Device),
+  falling back to the Android model when that is empty; HA's device `name` is the ESPHome
+  friendly_name, which the app fills from the same setting and refreshes on every reconnect, and a
+  rename in HA goes to `name_by_user`. The page gets no MAC, no ESPHome node name and, despite the
+  app's docs/js-api.md, no `uuid`. `configuration_url` (`http://<host>:<remote-admin port>`) exists
+  only while the app's Remote management is on with a password and HTTPS off. So an EMPTY Device
+  name (HA then shows "Kiosk Satellite", the page sees the model) or a duplicated one without the IP
+  fallback gives empty kiosk variables.
+
+**Resolution: `_resolveDefaultSelection(value)`** returns `{ready: false}` or `{ready: true, ids,
+rooms, label}`. `defaultSelectionTokens(value)`: a list is used as is (trimmed strings, finite
+numbers as strings), a number is one token, a string splits on commas, and anything else (null,
+`''`, a mapping) is no tokens, i.e. no opinion. HA parses a rendered result, so a template that
+renders a list arrives as an array and a bare number as a number. Each token, unioned:
+
+1. **A light listed in `entities`** is selected when `_isSelectableEntity`, group exempt or not:
+   naming a light is pointing at it, as `default_entity` is (§4).
+2. **An unlisted entity-shaped id** (`/^[a-z0-9_]+\.[a-z0-9_]+$/`) is ignored.
+3. **Anything else is an AREA.** It needs `hass.areas`, `hass.entities` and `hass.devices`
+   (otherwise not ready). `_areaIdFor(token)`: exact matches first, the `hass.areas` key and then a
+   name (trimmed); then the same ignoring case, the NAME before the lower-cased key; then an alias
+   (case-insensitive). So with one area whose id is `x` and another NAMED `x`, `x` is the first,
+   but `X` is the one named `x`: an id is a slug fixed when the area was created, and a name typed
+   with other capitals is far likelier to mean the area that has that name today. The first build
+   tried the lower-cased key before any name, so `Study` picked the area whose id is `study` over
+   the one named `Study` (review finding, DR7). The `kiosk_area` variable passes an id, so it is
+   always exact.
+   - With `room_tap`: first `_dsAspectPending()`. While the canvas takes its shape from the plan
+     image (`_wantsAutoAspect`) and `_imageSizeCache` still holds the probe's pending promise for
+     that URL, `_planAspect` falls back to the canvas box, a PROVISIONAL shape (the
+     `canvas_height` box), and rooms cut on it are cut again when the image lands: auto doorways
+     depend on the aspect, so membership changes and room ids are renumbered. The default is NOT
+     READY until then, and the promise gets one `.then` per pending entry that kicks again when
+     it settles, because a FAILED image (cached as null) does not change the canvas and nothing
+     else would wake the request; a failed or absent entry goes ahead on the box. The first build
+     resolved on the provisional cut, and on a UI-made card (no `aspect_ratio`, the plan image
+     sets the shape) the selection stopped matching any room the moment the image landed: no
+     outline, no caption, no panel beside the room (review finding, DR2a/DR2b). Then
+     `_roomModel(true)`; a null model (no measurable plan shape yet) is NOT READY -- wait, never
+     fall back, or the open would select something other than what the tap selects.
+     `_roomsForArea(model, areaId)`: the rooms whose `_roomAreaRanking` LEADS with the area, else
+     the rooms where it is SECOND with count x 3 >= total -- exactly the `_roomName` caption rule, so
+     "the room named after this area" is the room whose caption shows it. The matched rooms'
+     `selectable` are unioned; two rooms under one area act as a tap plus a hold-add.
+   - Without `room_tap`, or with no matching room: `_areaLights(areaId)`, the listed, placed (finite
+     `x`/`y`) lights with `_isSelectableEntity && !_isGroupExempt` and `_entityAreaId === areaId`,
+     the same filter as `_roomLights`: an area is an implicit selection.
+
+The label is the room tap's wording: areas only gives `"<names joined ' + '> selected, n lights[, k
+skipped]"` (room names from `_roomName`, the area's own name for the fallback, `k` the matched
+rooms' exempt members); any light id in the value gives `"n lights selected"`.
+
+Two refactors share code with the caption: `_entityAreaId(id)` (the entity's area, else its
+device's) now sits under `_entityAreaName`, with identical behaviour; `_roomAreaRanking(room)` is
+`_roomName`'s counting keyed by AREA ID, with the same sort and tie order (the area whose light comes
+first in the room), counting only areas the registry still has, with a name. **Keep the two in
+step**: a change to `_roomName`'s rule without `_roomAreaRanking` makes the default pick a different
+room from the one whose caption names the area. (One difference by construction: `_roomName` groups
+by NAME, the ranking by ID, so two areas sharing one name rank separately here.)
+
+**Applying: `_applyDefaultSelection(res)` does what a quick room TAP does** (`_commitRoomPress`).
+When the ids differ from the selection: `_lastTap = null`, `_lastRoomTap = {id: lastRoom.id, t: 0,
+key}` (null without rooms), `_commitSelection(ids)`, `_announce(label)`. `t: 0` means the next real
+tap is never read as a 350 ms repeat, and the `key` makes a one-light room outline through
+`_coveredRooms`' `_lastRoomTap.key` rule. When the ids ARE the selection already (perhaps picked by
+hand) and they are a room, it only sets `_lastRoomTap` and runs `_syncRoomVisuals`, so it reads as
+the room. No `_flashRoom`: a flash acknowledges a hand, and nobody gestured. An empty result leaves
+the selection alone. Either way `ds.appliedKey = _selKey(_selectedLights)` afterwards, and
+`ds.appliedSel` says whether that selection is the DEFAULT's: true when it selected something,
+otherwise whatever it was before (an empty result only records the user's selection). Everything
+visible follows from the one funnel: `_commitSelection` -> `updateLights` -> markers, `_syncRooms`'
+full path (the outline), the `.cf-room` caption and `_placeFloatingControls`, whose
+`_roomPlacementBox` puts the floating panel beside the room (§4a), and `_dropStaleFloatingPos`
+treats the default like any other group (a hand placement made for this group survives, any other is
+retired, §7). The Chrome harness compares the open with a REAL mouse tap on the same room: same
+selection, outline, panel target, caption, announcement and `_lastRoomTap` key.
+
+**The state machine.** One request slot, `ds.want`, ranked `follow` (1) < `open` (2) < `idle` (3)
+(`_dsRequest`); a lower request never replaces a higher one. An open records `ds.openKey`, the
+selection key when it was asked for. An idle return keeps what it outranks in `ds.under` (what it
+replaced, or a lower request that arrives while it waits, the highest kept), because a hand on the
+card can still cancel it (`_dsActivity`, below), and then whatever was waiting underneath, an open
+with its own key or a follow, is pending again (DR3b). Every path that consumes or drops a request
+clears both.
+
+- **`_dsKick`** coalesces a `_dsTryApply` onto the next frame and then a task of its own (the room
+  warm-up's pattern, so a first load cuts its rooms after the first paint, never inside it), with a
+  250 ms timeout backstop for a hidden page. It is free when nothing is pending, which is what lets
+  four hot paths call it on every pass, each the moment something a waiting request needs may have
+  arrived: `_onCanvasGeometryChanged` (first line), the canvas ResizeObserver after `_syncRooms` /
+  `_placeFloatingControls` (the first real box), the end of `_repaintCanvasLayers`, and the end of
+  `_renderAll` (mode exits). Also the host pointerup / pointercancel listeners, `_dsOnResult`,
+  `_dsInputsChanged`, `_dsConfigure` and `_dsOnConnect`. Nothing inside `updateLights` or
+  `_syncRooms` kicks, so there is no re-entry.
+- **`_dsTryApply`** needs the card connected with `_hass`, `_els.canvas` and a value, and no live
+  gesture (`_dsGestureLive`: `_dragState`, `_selectionStart`, `_selectionBox`, `_roomPress`,
+  `_pendingTap`, `_activeSliderGesture`, `_editPositionsMode`, `_wallEditMode`, or the floating
+  panel `.dragging`). NOT `_moreInfoOpen`: HA closes its more-info dialog without telling the card,
+  so that flag can stay up for good, and an idle return it blocked would never come. For a template
+  the value is `ds.result`, and only when `resultSubKey === wantKey` (rendered for the variables in
+  force now). An `open` is DROPPED when the selection key is no longer `openKey` (the user chose
+  before the default could resolve: theirs stands); a `follow` is dropped when touched. Then the
+  resolution; not ready leaves the request pending, and whatever was missing kicks it again.
+- **Touched is derived, never stored**: `_dsTouched()` is `_selKey(_selectedLights) !==
+  ds.appliedKey`. None of the ~15 selection mutation sites reports itself, and none needs to. Before
+  the first application `appliedKey` is undefined, so the card counts as touched.
+- **Open** (`_dsOnConnect`, in `connectedCallback` after `_releaseHeldHass()` and before
+  `_repaintCanvasLayers()`): the first attach (`!ds.seen`); a re-attach whose page address
+  (`_pageUrl()`: `location.pathname + location.search`, no hash) differs from the one recorded at
+  the detach (`ds.detachedUrl`, set by `_dsOnDisconnect` with `ds.detachedAt`), which is the view
+  being left and navigated back to: HA's `navigate()` pushes the new address BEFORE the router
+  takes the old view off the page, and the back button changes it before `popstate`, so the
+  detach records the address navigated TO and the re-attach sees the card's own; or a re-attach
+  after a detach of `DEFAULT_SELECTION_REOPEN_MS` (10000) or more without one (a conditional card
+  shown again, anything that does not navigate). Any other detach is HA MOVING the card and keeps
+  the user's selection (D4d, DR5, P2): a sections rebuild is a disconnect and a connect in one task
+  (§8f), but a masonry re-layout (`_createColumns` on a column-count change or an edit-mode toggle)
+  removes every column and re-inserts the cards one by one across `await`s of each card's
+  `computeCardSize` (up to 500 ms each), so a card late in a slow view can be off the page for more
+  than a second. The first build counted any detach of 1000 ms or more as an open and threw the
+  user's selection away there (review finding; emulated, not measured on a real view). An open
+  resets the idle clock and forgets a Kiosk sleep this card saw before it went away (`sleptAt`).
+  When want is `open` and either `room_tap` is off or `_roomCache.model`
+  exists, it applies SYNCHRONOUSLY, inside the attach task and before the repaint, so no frame shows
+  the selection the card was left with: a re-attach has its room model and, for the same variables,
+  its cached result. Otherwise it kicks (a first load: post-paint, D4a). A setConfig with a changed
+  value is an open as well.
+- **Kiosk wake.** Inside Kiosk Satellite (facade present when the listeners go on), window events
+  `kiosksatellite:screensaverstart` / `:screenoff` record `ds.sleptAt` (the FIRST of them: a
+  screensaver followed by the screen going off is one sleep, counted from its start) and
+  `kiosksatellite:screensaverstop` / `:screenon` are an open, only after a sleep this card saw and
+  only when it lasted `KIOSK_WAKE_MIN_MS` (1000) or more (shorter is a blink). A wake with no
+  recorded sleep is not an open: the second event of a screenon + screensaverstop pair, or a card
+  attached during the screensaver, which has had its open already (the first build re-applied the
+  default there, over a choice made in between; verifier finding, DR6). The app hides its screensaver freeze from
+  `visibilitychange` (the page keeps reporting visible), and when the map IS the view the app
+  returns to, nothing re-attaches the card, so these are the only "opened again" signals there.
+- **Page visibility is NOT an open**: switching desktop tabs is not opening the map. The visible
+  branch of `visibilitychange` calls `_dsIdleCheck()`, which fires an idle return that came due
+  while the hidden page's timers were throttled.
+- **Idle.** `_dsIdleMs()` is the idle in ms, 0 off. `_dsArmIdle` keeps ONE timer due at
+  `lastActivity + ms`, never in the editor preview (`_isInsideEditorPreview`). Activity
+  (`_dsActivity`) moves `lastActivity` and arms a timer if none runs, the
+  `_armFieldScratchRelease` pattern, so a press costs a clock read. `_dsIdleFire`: early, it
+  re-arms for what is left; with a gesture live it counts as activity and waits a full period;
+  otherwise `idle` + kick. An idle return applies whatever happened since, a cleared selection
+  included. Once it has fired no timer runs until the next activity: a tablet goes back once, not
+  every N seconds. The request waits a frame (the kick), and a hand that lands in that frame
+  restarted the idle clock, so `_dsActivity` also CANCELS a pending `idle` (`want = under`) and
+  re-arms: the return comes a full period after that hand. The first build kept the request as
+  "held by a live gesture" and applied it at the pointerup, replacing the tap the same press had
+  just made (review finding, DR3a).
+- **Activity and the gesture re-try are host listeners** (`_dsListen`), capture phase and passive:
+  `pointerdown`, `wheel`, `keydown` (activity), `pointerup`, `pointercancel` (activity plus a kick,
+  which is what retries a request a gesture held back). They go on whenever the option is set, idle 0
+  included, and come off on disconnect and teardown, with the Kiosk window listeners.
+- **Template change** (`_dsOnResult(result, key)`; undefined is stored as null): it stores
+  `result`, `resultKey` (JSON) and `resultSubKey`. A pending request just kicks. Otherwise a CHANGED
+  result is followed (`follow` + kick) only while untouched; touched, it is only stored, and the
+  next open or idle return uses it. An empty result is consumed like any other and records the
+  current selection as applied, so a template whose real answer arrives later (a kiosk area that
+  was not known yet) is still followed.
+- **Registry and user changes** (`_dsOnHass`, in `set hass` right after `_holdHassWhileUnseen`,
+  so a detached card does not run it): four identity compares, `hass.user`, `devices`, `areas`,
+  `entities`, each a new object only when it changes. A change calls `_dsInputsChanged` (ensure the
+  subscription, kick). It never reads `hass.states`, so an ordinary state update costs a card with
+  the option one boolean and four compares, and a card without it one boolean.
+- **Rooms cut again** (`_dsRoomsChanged`, called by `_roomModel` when it REPLACES an existing
+  model: a new plan shape, such as the image's ratio landing or a canvas whose width settled with
+  no `aspect_ratio`, new walls or dividers, a light moved or its selectability changed). A default
+  nobody has touched since it was applied, with no request pending, is asked again as a `follow`:
+  room ids are renumbered and membership can change, and a selection left over from the old cut
+  is no longer what a tap selects (DR2c). The same-content rebuild a setConfig causes re-resolves
+  to the same ids and changes nothing. Pending requests are skipped (they resolve on the new cut
+  anyway), which is also what keeps it quiet when the resolution itself builds a model.
+- **Disconnect** (`_dsOnDisconnect`, after `_unsubscribeTemplates`): `detachedAt`, `detachedUrl`, unsubscribe
+  (the result stays), cancel the kick, clear the idle timer, remove the listeners, leave the probe's
+  waiters. The connect path rebuilds all of it, which is §8f's rule for anything teardown destroys.
+
+**Interactions.**
+
+- `default_entity` is unchanged and independent: it names what the controls act on with NOTHING
+  selected. Any selection beats it, the default's included, and it still stands in when the default
+  resolves empty or the user clears.
+- `group_exempt`: an area leaves exempt lights out, through the room's `selectable` or
+  `_areaLights`; a light named by id is selected anyway (§4, "explicitly naming the light wins").
+- Editor preview: applies on open, so the author sees the template working (HA re-creates the
+  preview card on every keystroke), but never returns on idle, and never applies during edit
+  positions or wall mode (the gesture check).
+- Multiple cards: per-card state; only the Kiosk probe is shared.
+- Escape, a tap on empty floor, any selection: ordinary user changes, i.e. touched. The idle return
+  undoes them.
+- The keyboard (`_handleKeyDown`, a DOCUMENT listener). Its guard for Ctrl/Cmd+A, Escape and
+  Ctrl/Cmd+Z / Y treated "a selection exists" as "the user engaged the card", and the default makes a
+  selection exist from the moment the map opens, so the first build took Ctrl+A (preventDefault:
+  the page's own select-all stopped working), Escape (closing an HA dialog cleared the map) and the
+  undo chords from the whole dashboard without anyone touching the card (review finding, DR1a).
+  Now `ownSelection` is `size > 0 && !(this._ds && this._dsOwnsSelection())`: a selection the
+  default made (`ds.appliedSel`) and nobody has changed does not engage the card; with focus inside
+  it (`isOurCard`) the keys work as always. Without the option it is `size > 0`, as before. And the
+  Escape clear and Ctrl+A call `_dsActivity()`, because the host keydown listener never sees a key
+  pressed with focus elsewhere, so an idle return could overwrite a Ctrl+A made a moment earlier
+  (DR1b).
+- Kiosk Satellite's "Filter dashboard updates" drops only `subscribe_entities` change diffs for
+  entities not on the view; `render_template` events, registry results and `*_registry_updated`
+  events pass untouched, and a light id written inside the template string is scanned into the
+  view's allowlist like any id in the config.
+
+**Editor**: two rows under Interaction, directly after "Tap a Room to Select It" (`cfgRoomTap`):
+`cfgDefaultSelection` (an `input-row` text field, placeholder `{{ kiosk_area }}`, its sublabel
+listing the forms and variables) and `cfgDefaultSelectionIdle` (an `option-row` number field, min 0,
+max 86400, step 5, placeholder "Never"). `_setDOMValues` shows a YAML list as `a, b` (the card reads
+the comma string the same way) and the idle as `default_selection_idle || ''`. Both bind through
+`_bindTextInput` / `_bindNumberInput`, which fire `config-changed` themselves, and both DELETE their
+key when empty (idle also at 0); the text is stored as typed, a template verbatim; the idle goes
+through `normalizeSelectionIdle`, and the setter writes the saved value back into the field (the
+clamped seconds, or empty for "Never"), because HA's echo of the config does not redraw it: typing
+3 used to save 5 and keep showing 3 (verifier finding, DR8). A list from YAML stays a list until the field is edited. The
+markup is part of the one editor template literal, so `editor-structure.test.js` (§8h) covers it.
+
+**Tests** (synthetic ids and names only):
+
+- `.harness/default-selection.test.js [card.js] [baseline.js]`, node, on the shipped file with the
+  real `connectedCallback`, `disconnectedCallback`, `set hass`, `setConfig`, room model and
+  `_commitRoomPress`, a fake clock, and the DOM-heavy leaves (`updateLights`, `_renderAll`, the
+  field, placement) recorded: D1 normalizers, D2 resolver (id / name / alias, id beats name,
+  primary vs secondary room, two rooms, the no-room-tap fallback, light ids, not ready), D3 equal to
+  a tap (one-light room outlines, the next tap clears instead of repeating), D4 when it applies
+  (post-paint first open, same-task move keeps the user's choice, navigating away and back applies
+  synchronously, a dropped open, idle expiry / push-out / gesture deferral / restore after a clear,
+  0 = never, none in the preview, D4m the Kiosk wake), D5 follow / no follow when touched, D6 the
+  subscription (params, generation guard, renewal only when variables change, errors), D7 Kiosk
+  identity (name / name_by_user / case / IP, the same-named decoy, ambiguity, one shared probe,
+  timeout then a late answer, one retry), D8 cost (200 irrelevant updates resolve and schedule
+  nothing; `hass.states` is a Proxy whose `ownKeys` trap throws), D9 editor rows, D0 a card without
+  the option (with a baseline, D0b compares the whole lifecycle trace), and DR1-DR8, one case per
+  finding of the review round (DR1a/b the keyboard and its activity, DR2a/b/c the provisional plan
+  shape and the re-cut, DR3a/b the idle request a press cancels, DR4 a late event of an earlier
+  state's subscription, DR5 a detach without navigation for up to 10 s, DR6 the Kiosk wake without a
+  seen sleep, DR7 the area token order, DR8 the idle field); each fails on the first build except
+  DR2b, a guard for the new wait. A navigation is `leave()` / `comeBack()`, which set
+  `global.location.pathname` around the detach. 68 cases; on v1.60.0 all but five negative ones fail.
+- `.harness/default-selection.html` with `.harness/default-selection-drive.mjs [card] [baseline]`,
+  headless Chrome over CDP (own profile and port, in-process server, rAF shimmed to 16 ms; writes
+  `default-selection-results.json`): P0 a card without the option against the baseline (markup,
+  listener add/remove counts through mount, tap, detach, move and 20 updates, no
+  `subscribeMessage`), P1 the open against a real tap, P2 a 1.5 s detach on the same address keeps
+  the user's room, navigating away and back (`leaveView()` / `backToView()`, `history.pushState`
+  around the detach) re-applies it in the attach task, and a same-task move keeps it,
+  P3 the idle return pushed out by a wheel, P4 the template (nothing before the first result,
+  follow, no follow when touched, 50 updates open no subscription, a re-attach re-subscribes and
+  applies the cached result in the attach task), P5 outside / inside Kiosk Satellite (its own device,
+  not the decoy) and the screensaver wake, P6 the editor rows; 35 checks, 0 console errors.
+
+**Not verified against the real thing**: the HA `render_template` round trip (stubbed; the message
+shape and error behaviour come from HA core's source), that a real `getDeviceInfo().name` equals the
+HA device `name` (from the app's source, not hardware), that the screensaver events fire on a
+device, real touch timing, and the two editor rows inside HA. Known limits: a gesture flag that
+never clears keeps putting the idle return off; typing a template in the editor subscribes once per
+partial template (each distinct error warned once); a plain browser whose map is its home view gets
+no "open" on wake, only the idle return.
 
 ---
 
@@ -3305,6 +3675,9 @@ the rAF is not redundant.
 Template subscriptions had the identical shape -- `_unsubscribeTemplates()` in teardown with
 `_subscribeTemplates` only in `_renderAll` -- so a move froze every `type: template` canvas element at
 its last value, permanently. Rebuilt on connect, gated on the card actually having template elements.
+The default selection's `render_template` subscription (§4b) was built to the same rule from the
+start: `_dsOnDisconnect` drops it with its timers and listeners, `_dsOnConnect` rebuilds them, and the
+last result survives the detach so a re-attach applies it inside the attach task.
 
 `disconnectedCallback` also zeroes the field's two off-screen canvases through
 `_releaseFieldBuffers()` (the scratch a partial repaint composes on, and the `render_scale` buffer,
@@ -3468,6 +3841,7 @@ Two hardening notes on the sweep: the angular step is floored at `PI/256` and th
 ```
 setConfig(config)
   ├─ config = unpackEntities(config)  (first statement: grouped entries -> legacy maps, §0)
+  ├─ _dsConfigure(prev values)  (returns at once without default_selection, §4b)
   └─ if hass already set: _renderAll()
 
 Editor setConfig(config)
@@ -3482,12 +3856,14 @@ Editor _fireConfigChanged()
 set hass(hass)
   ├─ _holdHassWhileUnseen(): card detached (never the first call)
   │    -> _hass = newest, _hassShown = last hass the DOM shows, return
+  ├─ if this._ds: _dsOnHass()  (user / registry identities only, §4b)
   ├─ first time: _renderAll()
   ├─ otherwise + relevant change (diffed from _hassShown if one was held): updateLights()
   └─ otherwise: _refreshEntityIcons() while !_iconsSettled
 
 connectedCallback (before _repaintCanvasLayers)
-  └─ _releaseHeldHass(): ONE set hass, from _hassShown to the newest
+  ├─ _releaseHeldHass(): ONE set hass, from _hassShown to the newest
+  └─ if this._ds: _dsOnConnect()  (an open applies here, synchronously, when it can, §4b)
 
 _renderAll()
   ├─ _cancelActiveInteractions()
@@ -3500,7 +3876,8 @@ _renderAll()
   ├─ _noteCanvasRepaint() (attached only: the observer's first notification may skip the field draw)
   ├─ _refreshEntityIcons()
   ├─ _updateSeparatorVisibility() (rAF)
-  └─ _subscribeTemplates() (with generation guard)
+  ├─ _subscribeTemplates() (with generation guard)
+  └─ if this._ds: _dsKick()  (a default selection held back by a mode or a missing DOM, §4b)
 
 updateLights()
   ├─ Per .light whose state object or selected flag changed (_markerPaint):
@@ -3525,6 +3902,10 @@ updateLights()
 - `SpatialLightColorCard.TEMP_TOLERANCE = 100` — Kelvin tolerance for temperature dedup and matching.
 - `SpatialLightColorCard.FIELD_PARTIAL_MAX = 32` — partial repaints of the light field in a row before the next painting draw repaints in full (§8).
 - `SpatialLightColorCard.FIELD_SCRATCH_IDLE_MS = 30000` / `FIELD_SCRATCH_HIDDEN_MS = 2000` — how long the partial painter's scratch canvas may sit unused while the page can be seen; the hidden limit is a guard only, since no partial repaint runs while the page is hidden (§8f).
+- `SpatialLightColorCard.DEFAULT_SELECTION_IDLE_MIN = 5` / `DEFAULT_SELECTION_IDLE_MAX = 86400` — the clamp for a positive `default_selection_idle`, in seconds; the minimum is a static so a harness can lower it (§4b).
+- `SpatialLightColorCard.DEFAULT_SELECTION_REOPEN_MS = 10000` — a detach at least this long ends in an "open" that re-applies `default_selection` even with no navigation; a re-attach on a changed page address is an open at any length, and any other is HA moving the card (§4b).
+- `SpatialLightColorCard.KIOSK_WAKE_MIN_MS = 1000` — the shortest Kiosk Satellite sleep (screensaver or screen off, as this card saw it) whose wake counts as an open (§4b).
+- `SpatialLightColorCard.KIOSK_PROBE_TIMEOUT_MS = 2000` — how long a template using kiosk variables waits for `window.kioskSatellite.getDeviceInfo()` before rendering without them; `static _kioskProbe` is that one lookup, shared by every card on the page (§4b).
 - `SpatialLightColorCard.ENTITY_SETTING_KEYS` — the eleven `[short key, legacy map]` pairs a light's `entities:` entry can carry, in the order the editor writes them; read by `unpackEntities` and `packEntities` (§0). Must name the same maps as the editor's `ENTITY_KEYED_OVERRIDES` (§8c-i).
 
 ---
